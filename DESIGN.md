@@ -14,7 +14,7 @@ Memoria is a cache, and every operation is best-effort. It makes no strong guara
 - **No transactions.** Multi-step operations such as replacement and recursive deletion are not atomic. Other operations can interleave with them and observe intermediate states.
 - **No isolation between concurrent operations.** The last write applied by the Server wins, and a concurrent deletion can remove a newly written entry.
 - **No snapshots.** Enumeration is ordered by update time, but it can omit or duplicate entries while the cache changes.
-- **No exact timing.** Physical removal of expired entries, their cascades, and their events happen some time after the expiration instant, not at it.
+- **No exact timing.** Physical removal of expired entries and their events happen some time after the expiration instant, not at it.
 - **No global ordering of notifications.** Different Clients can observe the same events at different times.
 - **No exactly-once notifications across processes.** With a Storage, events originating in another process can be lost or delivered more than once.
 
@@ -38,6 +38,7 @@ export interface Entry<T = unknown> {
 - Identifiers are caller-supplied keys identifying individual entries.
 - Parent identifiers refer to entries in the same cache. Parents may be declared before they exist.
 - Multiple parents are allowed. Deleting any parent recursively deletes a shared child, even when other parents remain.
+- An entry never expires after any of its existing parents: a parent bounds the expiration of its descendants.
 - Tags express membership and support queries. They do not create dependencies by themselves.
 - Parent identifiers and tags have set semantics: duplicates have no additional meaning.
 - Timestamps are Unix milliseconds. Persistent entries have `staleAt` and `expiresAt` set to `null`.
@@ -154,11 +155,7 @@ export interface GetOptions {
   allowStale?: boolean
 }
 
-export interface DeleteOptions {
-  recursive?: boolean
-}
-
-export interface SetOptions extends DeleteOptions {
+export interface SetOptions {
   parentIds?: readonly string[]
   tags?: readonly string[]
   ttl?: number
@@ -196,7 +193,7 @@ export interface CacheAPI<T = unknown> {
 
   get(id: string, options?: GetOptions): Promise<Entry<T> | undefined>
   set(id: string, value: T, options?: SetOptions): Promise<void>
-  delete(id: string, options?: DeleteOptions): Promise<void>
+  delete(id: string): Promise<void>
 
   list<O extends ListOptions = {}>(options?: O): Promise<ListItem<T, O>[]>
   listByTags<O extends ListOptions = {}>(
@@ -253,12 +250,15 @@ Listing remains a debugging-oriented, best-effort operation: there is no snapsho
 For an existing entry, the default sequence is:
 
 1. Read the previous metadata, retaining its `createdAt`.
-2. Invoke the protected deletion path, with `recursive: true` by default.
+2. Invoke the protected deletion path, which deletes the previous entry and all its descendants.
 3. Await deletion and the identified dependent cascade.
-4. Write the replacement value, metadata, and indexes.
-5. Emit `upsert` after the write completes.
+4. Bound the new expiration by the entry's existing parents.
+5. Write the replacement value, metadata, and indexes.
+6. Emit `upsert` after the write completes.
 
-`recursive: false` suppresses dependent deletion. First writes do not delete or cascade. Updates retain `createdAt`; new entries receive the current timestamp. Every write sets `updatedAt` to the current timestamp.
+Replacement always deletes descendants; there is no way to replace an entry while keeping its children. Applications that need to change data without invalidating dependents keep that data in a separate entry and use the parent only as a grouping node. A parent does not even need to be written: children can declare it, and deleting its identifier still deletes them.
+
+First writes do not delete or cascade. Updates retain `createdAt`; new entries receive the current timestamp. Every write sets `updatedAt` to the current timestamp.
 
 Protected operations may be asynchronous, so replacement is not atomic. Readers may observe a miss between deletion and publication. Concurrent operations are best-effort: the last write applied by the Server wins among writes, and concurrent deletion can remove a newly written entry.
 
@@ -272,11 +272,11 @@ There is no eviction. When the cache is full, `set()` for a new identifier fails
 
 ### Deletion and dependencies
 
-`delete()` is recursive by default. It deletes the target and all reachable children, cleaning parent and tag references. `recursive: false` deletes only the target. Incoming references from its own parents are removed, but its children index must remain available while children still reference that identifier.
+`delete()` is always recursive. It deletes the target and all reachable descendants, cleaning parent and tag references. There is no non-recursive deletion: a child surviving its deleted parent is exactly the stale data that dependencies exist to prevent.
 
-An absent target is not an error. Recursive deletion can still traverse children of an absent parent. Every traversal shares a visited-identifier set, tolerating cycles and multiple paths to the same entry.
+An absent target is not an error. Deletion can still traverse children of an absent parent. Every traversal shares a visited-identifier set, tolerating cycles and multiple paths to the same entry.
 
-There is no separate invalidation operation: deletion is the invalidation path. Explicit deletion, replacement, and expiration use the same overridable operations. A completed deletion awaits the cascade over the dependents it identified, without promising a transactional snapshot.
+There is no separate invalidation operation: deletion is the invalidation path. Explicit deletion and replacement use the same overridable operations. A completed deletion awaits the cascade over the dependents it identified, without promising a transactional snapshot.
 
 ### Freshness and expiration
 
@@ -287,9 +287,25 @@ Durations are milliseconds:
 - `expiresAt` is `staleAt` plus the additional `staleTtl` window.
 - `staleTtl: 0` means no stale window.
 
-Entering the stale window does not trigger a cascade. Final expiration does. Reads enforce expiration immediately, independently of physical cleanup. Cascades and index cleanup may run later.
+Reads enforce expiration immediately, independently of physical cleanup, which may run later.
 
-Metadata and pending expiration work must survive until their deletion flow finishes. In particular, expiration must not discard the tags and relationships needed by an overridden deletion policy.
+### Expiration bound
+
+A parent bounds the expiration of its descendants, so that nothing outlives what it depends on:
+
+- When an entry is written, its `expiresAt` is the earliest among the requested one and the `expiresAt` of each parent that exists at that moment.
+- A persistent parent imposes no bound. A parent that does not exist yet imposes none either: its future children can request any time to live.
+- A persistent entry with an expiring parent becomes expiring.
+- When a parent is written for the first time and children already declare it, it bounds them, and through them their own descendants, recursively. This can impose an expiration on entries that had none.
+- The earliest expiration always wins, at every level.
+
+`staleAt` is not adjusted. It can end up later than `expiresAt`, which is harmless because the entry is removed first.
+
+The originally requested time to live is not retained, so a bound is never lifted afterwards. Replacing a parent deletes its descendants anyway.
+
+The bound is best-effort like everything else. An entry written while its parent is changing can escape it and survive until its own expiration.
+
+Because of the bound, expiration never cascades: when an entry expires, its descendants have expired already or expire at the same instant by themselves. Neither entering the stale window nor final expiration triggers a deletion cascade. Tags never propagate expiration.
 
 ## Protected extension model
 
@@ -319,14 +335,15 @@ export interface DeleteContext {
 // Symbol method signature inside Server:
 [kDelete](
   id: string,
-  options: DeleteOptions,
   context: DeleteContext
 ): Promise<void>
 ```
 
-The context is created once for a deletion flow. Descendant calls share `visited`, use reason `delete`, and dispatch through the overridable deletion method. A specialization can select additional dependents through `[kListByTags]()` and traverse them in the same flow. No complete dependency graph needs to be computed during writes.
+The context is created once for a deletion flow. With reason `delete`, descendant calls share `visited` and dispatch through the overridable deletion method. A specialization can select additional dependents through `[kListByTags]()` and traverse them in the same flow. No complete dependency graph needs to be computed during writes.
 
-Overrides of cache policy on a Client have no effect on expiration, which originates in the Server. Client subclasses add operations or adapt messages; they do not define policy.
+With reason `expire`, the default implementation removes only that entry and does not traverse descendants, which expire by themselves. This reason is used only without a Storage.
+
+Client subclasses add operations or adapt messages; they do not define policy.
 
 ## Storage
 
@@ -346,7 +363,7 @@ export interface Storage {
 }
 ```
 
-The common contract covers lifecycle only. Data access, expiration ownership, and change propagation are specific to each implementation, which the Server drives through that implementation's own operations. The Server initializes its Storage during `initialize()` if it is not initialized yet, and closes it during `close()`.
+The common contract covers lifecycle only. Data access, expiration, and change propagation are specific to each implementation, which the Server drives through that implementation's own operations. The Server initializes its Storage during `initialize()` if it is not initialized yet, and closes it during `close()`.
 
 Storage implementations live in separate entry points and load their dependencies lazily with `await import()` during `initialize()`. Importing Memoria never loads a storage driver, and a missing driver fails initialization with `MEMORIA_MISSING_DEPENDENCY`.
 
@@ -357,7 +374,7 @@ With a Storage configured, the Server's behavior changes as follows:
 - **Enumeration.** `list()`, `listByTags()`, and `children()` always query the Storage, because other processes write to it and local indexes would be incomplete.
 - **Writes and deletions.** They are applied to the Storage, then to the local copy. Cascades still run in the Server through the protected deletion flow, invoked for every descendant exactly as without a Storage.
 - **Capacity.** `maxEntries` bounds only the local copy and is local to the process. When the local copy is full, writes still reach the Storage and the entry is simply not retained locally. `MEMORIA_FULL` is never raised.
-- **Expiration.** The timer runs on the Storage's shared expiration data, and only in the Server that currently owns expiration processing.
+- **Expiration.** The Storage removes expired entries by itself. The Server runs no expiration timer for shared data and does not observe expirations: no `expire` event is emitted and the protected deletion flow is not invoked with reason `expire`. Reads still enforce expiration immediately.
 - **Notifications.** Events originating in other processes reach the Server through the Storage. The Server drops its local copy of the affected entry and delivers the event to its subscribed Clients. It does not start a cascade or republish the event.
 - **Clocks.** Timestamps come from each Server's local clock. Clock differences between hosts shift freshness and expiration by the same amount, which is part of the best-effort contract.
 
@@ -413,9 +430,9 @@ export type Unsubscribe = () => void
 
 - `upsert`: an entry was created or replaced.
 - `delete`: an entry was removed explicitly or through a dependent cascade.
-- `expire`: the source entry was removed because of final expiration.
+- `expire`: an entry was removed because of final expiration. It is emitted only without a Storage.
 
-A removal emits one event: the expired source emits `expire`, while deleted descendants emit `delete`. Events follow the corresponding applied mutation; an individual event does not imply completion of the entire cascade. A replacement can emit `delete` followed by `upsert`.
+A removal emits one event. Each expired entry emits its own `expire`; expiration deletes no descendants, so it emits no `delete`. Events follow the corresponding applied mutation; an individual event does not imply completion of the entire cascade. A replacement can emit `delete` followed by `upsert`.
 
 Notifications describe changes; receivers do not execute cascades in response. The Server's mutation path owns propagation.
 
@@ -427,23 +444,21 @@ The Server delivers events directly on the Client ports. No broadcast channel is
 - The Server sends the events of a mutation before the response to that mutation. Both travel on the same port, so when `await client.set()` resolves, that Client's listeners have already observed the `upsert`.
 - There is no ordering guarantee across Clients: each port has its own order, and different Clients can observe events at different times.
 
-Every event passes through `[kPublish](event)` on the Server. A Server subclass can override it to observe or extend publication without a Client. Mutation and expiration paths remain responsible for completing their identified cascades even when no Client is subscribed.
+Every event passes through `[kPublish](event)` on the Server. A Server subclass can override it to observe or extend publication without a Client. Mutation paths remain responsible for completing their identified cascades even when no Client is subscribed.
 
 ## Expiration processing
 
+This section applies without a Storage. With one, the Storage removes expired entries by itself and the Server runs no timer.
+
 The Server does not poll at a fixed interval. It keeps a single timer armed on the nearest final expiration among its entries. When the timer fires, the Server processes a bounded batch of due entries and rearms the timer on the next expiration. If more entries are due than one batch allows, processing continues on a later turn of the event loop, so Client requests are not starved. When no entry has an expiration, there is no timer and no background work.
 
-`expirationResolution` sets the minimum granularity of the timer, in milliseconds. Expirations closer together than this value are processed by the same firing, which avoids one timer per entry. Cascades and `expire` events can therefore be delayed by up to that amount; reads are unaffected, since they enforce expiration immediately.
+`expirationResolution` sets the minimum granularity of the timer, in milliseconds. Expirations closer together than this value are processed by the same firing, which avoids one timer per entry. Physical removal and `expire` events can therefore be delayed by up to that amount; reads are unaffected, since they enforce expiration immediately.
 
 The timer is a `setTimeout`, so it is subject to event loop delay. A busy Server thread, a long cascade, or a slow protected override postpones the firing, and bounded batches spread a large backlog over several turns. `expiresAt` is therefore the earliest instant at which an entry can be removed, not the instant at which it is removed. The delay between the two is unbounded in principle and adds to `expirationResolution`.
 
-Before processing a due entry, the Server rechecks its current metadata, since the entry may have been renewed. It then invokes the protected deletion flow with reason `expire`. The structure that orders entries by expiration is an implementation detail.
-
-The pending entry reference and required metadata remain until the cascade has completed. Overridden deletion policies can fail; partial failures leave enough state to retry. Entries discovered through tag or child indexes during deletion must not be excluded merely because they are already expired: they may have their own unprocessed dependents.
+Before processing a due entry, the Server rechecks its current metadata, since the entry may have been renewed. It then invokes the protected deletion flow with reason `expire`, which removes that entry and its index references. It does not traverse descendants: because of the expiration bound, they are due at the same time or earlier and are processed as entries of their own. The structure that orders entries by expiration is an implementation detail.
 
 Cleanup is idempotent and best-effort. A renewal racing after the recheck may still be deleted. Reads independently reject expired entries even if cleanup is delayed.
-
-The implementation must preserve recoverability throughout index removal, not just retain the root identifier. For example, removing a parent-child link before finishing that child's cascade must not make unfinished work unreachable on retry.
 
 ## Errors
 
@@ -464,7 +479,7 @@ Application errors have stable codes, defined centrally using the package's erro
 | `MEMORIA_MISSING_DEPENDENCY` | A Storage driver is not installed |
 | `MEMORIA_CLOSE_FAILED` | Resource shutdown failed |
 
-Multiple shutdown failures are retained in the error cause. Expiration failures must be observable through the Server's error reporting and leave work retryable. Missing entries, expired reads, and deletions with no matching entries are normal results, not errors.
+Multiple shutdown failures are retained in the error cause. Expiration failures must be observable through the Server's error reporting. Missing entries, expired reads, and deletions with no matching entries are normal results, not errors.
 
 ## Future improvements
 
