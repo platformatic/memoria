@@ -1,26 +1,156 @@
 # Memoria design
 
-Memoria is a generic hierarchical cache. Each caller-supplied identifier identifies one value. Entries can have multiple parents and arbitrary tags.
+Memoria is a cache for Node.js in which entries can depend on each other. It is the foundation for [undici-cache-redis](https://github.com/platformatic/undici-cache-redis) version 2.
 
-A cache is held in memory by one `Server`. Any number of `Client` instances, on the same thread or on other threads of the process, access it through message ports. The Server owns the only copy of the data and runs every policy decision; Clients forward operations and receive results.
+## TL;DR
 
-This document defines the in-memory design and the common contract. A Server can optionally be given a Storage that shares the cache with other processes; the only one defined so far is described in [Valkey storage](#valkey-storage), at the end of this document.
+- **What it stores.** Entries: an identifier, a value, optional parents, optional tags, and an optional time to live.
+- **What makes it different.** Entries form a hierarchy. Deleting or rewriting an entry deletes everything below it, and an entry never lives longer than its parents. Derived data cannot survive the data it was derived from.
+- **Where the data lives.** In one `Server` per cache. Every thread that needs the cache uses a `Client`, which sends requests to the Server and waits for answers. Clients hold no data.
+- **How it is shared between processes.** Optionally, the Server is given a Storage. The only one designed so far is Valkey. Valkey then holds the data and each Server keeps a local copy of what it has used.
+- **How it is customized.** By subclassing the Server. undici-cache-redis version 2 is such a subclass.
+- **What it promises.** Very little: it is a cache, not a database. See [What you can rely on](#what-you-can-rely-on).
+- **What breaks.** Memoria is a new package, so nothing breaks in Memoria itself. The breaking changes are for users moving from undici-cache-redis version 1 to version 2, and they are listed in [Breaking changes](#breaking-changes).
 
-## Guarantees
+The first part of this document, up to [Breaking changes](#breaking-changes), explains the design and is meant to be read from top to bottom. Everything after it is reference material for whoever implements or extends Memoria.
 
-Memoria is a cache, and every operation is best-effort. It makes no strong guarantees, and applications must not rely on it as a source of truth.
+## Entries, parents, and tags
 
-- **No durability.** Without a Storage, data lives only in the Server's memory and is lost when the Server closes or its thread exits. A Storage outlives the Server, but it is still a cache and can lose or evict data.
-- **No transactions.** Multi-step operations such as replacement and recursive deletion are not atomic. Other operations can interleave with them and observe intermediate states.
-- **No isolation between concurrent operations.** The last write applied by the Server wins, and a concurrent deletion can remove a newly written entry.
-- **No snapshots.** Enumeration is ordered by update time, but it can omit or duplicate entries while the cache changes.
-- **No exact timing.** Physical removal of expired entries and their events happen some time after the expiration instant, not at it.
-- **No global ordering of notifications.** Different Clients can observe the same events at different times.
-- **No exactly-once notifications across processes.** With a Storage, events originating in another process can be lost or delivered more than once.
+An entry is a value stored under an identifier chosen by the application. Two optional pieces of information describe how it relates to other entries:
 
-The sections below state the few properties that do hold, such as reads never returning an entry past its expiration and events preceding the response to their mutation on the same port. Anything not stated explicitly is not guaranteed.
+- **Parents** are dependencies. "`profile:1` has parent `user:1`" means "`profile:1` was built from `user:1` and is worthless without it".
+- **Tags** are labels. They are used to find entries, for example "every entry tagged `profiles`". They create no dependency.
 
-## Data model
+```ts
+await client.set("user:1", user, { ttl: 60_000 });
+await client.set("profile:1", profile, {
+  parentIds: ["user:1"],
+  tags: ["profiles"],
+});
+
+await client.delete("user:1"); // Also deletes profile:1.
+```
+
+![Parents, children and expiration](diagrams/dependencies.png)
+
+Two rules follow from "a child is worthless without its parent":
+
+1. **Deleting or rewriting an entry deletes all its descendants.** Rewriting counts because the old value, which the descendants were built from, is gone.
+2. **An entry never expires after its parents.** If `user:1` expires at 10:00 and `profile:1` asks to live until 11:00, `profile:1` also expires at 10:00. This is called the expiration bound.
+
+The second rule has a useful consequence: when an entry expires, its descendants have already expired or expire at the same moment by themselves. Nobody has to watch for expirations and clean up after them, which is what keeps the Valkey storage simple.
+
+An entry can have several parents, and a parent does not need to exist: children can name a parent that is never written, and deleting that identifier still deletes them. This makes a parent usable as a plain group name.
+
+## One Server, many Clients
+
+![One Server, many Clients](diagrams/topology.png)
+
+A Node.js application often runs on several threads, and all of them need to see the same cache. In Memoria one thread hosts the `Server`, which holds the data. Every thread that uses the cache, including the Server's own thread, creates a `Client`. A Client opens a private channel to the Server, sends each operation as a message, and waits for the answer.
+
+```ts
+// On the thread chosen by the application.
+const server = new Server({ name: "responses", ttl: 60_000 });
+await server.initialize();
+
+// On any thread of the process.
+const client = new Client({ name: "responses" });
+await client.initialize();
+
+await client.set("a", value);
+```
+
+### Why client-server
+
+There are three ways to give several threads the same cache.
+
+| Approach | What it costs |
+| --- | --- |
+| Every thread keeps its own copy, and the copies are kept in sync | Every write is broadcast to every thread. Listing entries or deleting descendants means asking all threads and waiting for all of them, so the threads must also track who is alive. |
+| All threads read and write one block of shared memory | It needs a native engine with its own locks and memory management, and a recovery plan for a thread that dies while holding a lock. Custom logic written in JavaScript cannot live there, and change events still need a separate transport. |
+| One thread owns the data and the others send it messages | Every operation pays for a message in each direction, and the owner is a single point of failure for the process. |
+
+Memoria uses the third. The reason is that its interesting operations span several entries: deleting descendants, bounding expirations, finding entries by tag. These are simple to write, and simple to get right, only where all the data and all the indexes are in one place. With a single owner:
+
+- There are no copies to keep in sync inside a process.
+- The rules run in exactly one place, so custom behavior is one Server subclass.
+- A Client on the Server's own thread works exactly like a remote one, so there is one behavior to understand and test.
+- With a Storage, only the Server connects to Valkey: one set of connections per process rather than one per thread.
+
+The price is the one in the table: a round trip per operation, and a cache that disappears if the Server's thread stops.
+
+## Sharing a cache across processes
+
+A Server alone covers one process. To share a cache between processes or hosts, the Server is given a Storage:
+
+```ts
+const server = new Server({
+  storage: new ValkeyStorage({ prefix: "responses" }),
+});
+```
+
+![Sharing a cache across processes](diagrams/storage.png)
+
+Nothing changes for Clients. They still talk only to their Server. What changes is the Server's role:
+
+- **Valkey holds the cache.** The Server's memory becomes a local copy of the entries it has read or written, so that repeated reads do not reach Valkey.
+- **The rules still run in the Server.** Valkey only stores and retrieves single entries. It never deletes descendants or computes an expiration.
+- **Servers tell each other what changed.** After a write or a deletion, a Server publishes an event. The other Servers drop their local copy of that entry and reload it on the next read.
+- **Valkey removes expired entries by itself.** Because of the expiration bound nothing has to cascade, so no Server watches for expirations.
+
+## What you can rely on
+
+Memoria is a cache, not a database. A hit is an optimization, a miss is always a normal answer, and the application must be able to rebuild any entry.
+
+These properties hold:
+
+- A read never returns an entry past its expiration, even when the entry has not been physically removed yet.
+- Values are copied on the way in and on the way out. A caller never shares an object with the cache.
+- When `await client.set()` or `await client.delete()` resolves, the listeners of that same Client have already received the events of that operation.
+- When `delete()` resolves, the descendants it found have been deleted too.
+
+Everything else is best-effort. In particular:
+
+| If you expect that... | What actually happens |
+| --- | --- |
+| Data survives a restart | Without a Storage it is lost with the Server. With one, Valkey can still lose or evict it. |
+| A rewrite is atomic | It is a sequence of steps. Between the deletion of the old entry and the write of the new one, a reader gets a miss. |
+| Concurrent writes are isolated | The last one applied wins, and a concurrent deletion can remove an entry that was just written. |
+| A listing is a consistent picture | Entries can be missed or repeated while the cache changes. |
+| An entry disappears exactly when it expires | Reads stop returning it at that moment. Its removal, and the `expire` event, come some time later. |
+| All Clients see events in the same order | Each Client has its own order. |
+| Events from other processes arrive exactly once | They can be lost or repeated. |
+
+## Breaking changes
+
+Memoria is new, so it has no previous version to break. This section is for users of undici-cache-redis: version 2 is rebuilt on Memoria, and the following changes are visible when moving from version 1. Details are in [Application to undici-cache-redis version 2](#application-to-undici-cache-redis-version-2).
+
+| Change | Impact | What to do |
+| --- | --- | --- |
+| A response that expires no longer invalidates the responses that depend on it | Applications that relied on this keep serving the dependent responses until they expire by themselves | Declare the dependency through parents, as described in [Optional: restoring invalidation on expiration](#optional-restoring-invalidation-on-expiration) |
+| The data layout in Valkey is new | Version 2 cannot read what version 1 wrote | Use a different prefix. The cache starts empty; no migration tool is planned in this document |
+| Valkey 9.0 or Redis 8.0 is required | Older servers cannot be used | Upgrade the server before upgrading the library |
+| Node.js `>= 22.22.0` or `>= 24.6.0` is required | Older runtimes cannot be used | Upgrade Node.js |
+| The store is split into a Server and Clients | Something in each process must create the Server, and only that thread connects to Valkey | Create one Server per process; the exact public interface is defined with the version 2 implementation |
+
+Invalidation when a response is updated or deleted, including invalidation by tag, is not a breaking change: version 2 keeps it.
+
+---
+
+The rest of this document is reference material. It is organized by what the reader wants to do:
+
+| To... | Read |
+| --- | --- |
+| Use the cache from application code | [Entries](#entries) and [Using the cache](#using-the-cache) |
+| Understand how Clients and the Server work together | [Inside a process](#inside-a-process) |
+| Add behavior of your own | [Extending the Server](#extending-the-server) |
+| Write a new Storage | [Storage](#storage) |
+| Understand how data is kept in Valkey | [Valkey storage](#valkey-storage) |
+| See how undici-cache-redis uses all of this | [Application to undici-cache-redis version 2](#application-to-undici-cache-redis-version-2) |
+
+## Entries
+
+This is what the cache returns for an entry:
 
 ```ts
 export interface Entry<T = unknown> {
@@ -35,119 +165,31 @@ export interface Entry<T = unknown> {
 }
 ```
 
-- Identifiers are caller-supplied keys identifying individual entries.
-- Parent identifiers refer to entries in the same cache. Parents may be declared before they exist.
-- Multiple parents are allowed. Deleting any parent recursively deletes a shared child, even when other parents remain.
-- Cycles among parents are tolerated, not rejected. Entries in a cycle bound each other's expiration, and updating or deleting one of them deletes the others. An entry cannot be its own parent: the Server removes its identifier from its own `parentIds`.
-- An entry never expires after any of its existing parents: a parent bounds the expiration of its descendants.
-- Tags express membership and support queries. They do not create dependencies by themselves.
-- Parent identifiers and tags have set semantics: duplicates have no additional meaning.
-- Timestamps are Unix milliseconds. Persistent entries have `staleAt` and `expiresAt` set to `null`.
-- `createdAt` is the time of the first write and survives replacement. `updatedAt` is the time of the latest write and defines enumeration order.
-- Values cross a message port, so they must be supported by the structured clone algorithm. Values are always copied: a caller never shares a reference with the cache.
+| Field | Meaning |
+| --- | --- |
+| `id` | The identifier chosen by the caller |
+| `value` | The cached value |
+| `parentIds` | The entries this one depends on |
+| `tags` | The labels used to find it |
+| `createdAt` | When the entry was first written. It survives rewrites |
+| `updatedAt` | When the entry was last written. Listings are ordered by it |
+| `staleAt` | When the entry becomes stale, or `null` |
+| `expiresAt` | When the entry stops existing, or `null` |
 
-Specialized classes can build additional policies using identifiers, relationships, tags, and protected operations.
+All times are Unix timestamps in milliseconds. An entry with `staleAt` and `expiresAt` set to `null` never expires and is called persistent.
 
-## Topology
+Values travel between threads, so they must be of a type that the structured clone algorithm supports. They are always copied.
 
-```ts
-// On the thread chosen by the application.
-const server = new Server({ name: "responses", ttl: 60_000 });
-await server.initialize();
+A few details about parents and tags:
 
-// On any thread of the process, including the Server's own thread.
-const client = new Client({ name: "responses", serverThreadId: 0 });
-await client.initialize();
+- Parents and tags are sets. Listing the same one twice changes nothing.
+- An entry cannot be its own parent. If its identifier appears in its own `parentIds`, the Server removes it.
+- With several parents, deleting any one of them deletes the child, even when the others remain.
+- Cycles among parents are accepted. The entries of a cycle limit each other's expiration, and rewriting or deleting one of them deletes the others.
 
-await client.set("a", value, { tags: ["x"] });
-```
+## Using the cache
 
-- A `Server` holds exactly one cache. Applications needing several caches create several Servers, on the same thread or on different ones, and distinguish them by `name`.
-- Memoria never creates threads. The application instantiates the Server on the thread it wants.
-- Connections form a star: each Client has one dedicated `MessageChannel` to its Server. Clients never communicate with each other.
-- There is no separate in-thread implementation. A Client on the Server's thread uses the same channel, with both ports living on that thread. Behavior, copying semantics, and extension points are identical in both arrangements.
-- Expiration and dependency cascades run only in the Server.
-
-```ts
-export interface ServerOptions {
-  name?: string;
-  ttl?: number;
-  staleTtl?: number;
-  maxEntries?: number;
-  expirationResolution?: number;
-  storage?: Storage;
-}
-
-export interface ClientOptions {
-  name?: string;
-  serverThreadId?: number;
-  port?: MessagePort;
-  connectTimeout?: number;
-  requestTimeout?: number;
-}
-```
-
-`name` defaults to `'default'`. `serverThreadId` defaults to `0`, the main thread.
-
-### Connection establishment
-
-The Client opens the connection. During `client.initialize()` it creates a `MessageChannel` and sends one port to the Server's thread with `postMessageToThread()`, inside a connect message carrying the cache name and the Client identity. An initialized Server listens for the process `workerMessage` event, accepts connect messages matching its name, and ignores the others. When the destination is the current thread, the message is delivered locally.
-
-The Server answers on the received port with its own identity, completing the handshake. The handshake also detects a port that is not attached to a Server.
-
-A Client may start before its Server is ready. `client.initialize()` retries the connection until `connectTimeout` elapses, then fails with `MEMORIA_CONNECT_FAILED`.
-
-Applications that manage ports themselves can call `server.connect()`, which returns a `MessagePort`, deliver it by any means, and pass it as the `port` option. The same handshake runs on that port; `name` and `serverThreadId` are then unused.
-
-This mechanism requires Node.js `>= 22.22.0 || >= 24.6.0`.
-
-### Message protocol
-
-Every message is a plain object with a namespaced `type`. Requests carry an `id` that correlates them with their response.
-
-```ts
-{ type: 'plt.memoria.get', id: 42, ...payload }     // Request.
-{ type: 'plt.memoria.response', id: 42, result }    // Successful response.
-{ type: 'plt.memoria.error', id: 42, error }        // Failed response.
-{ type: 'plt.memoria.event', event }                // Notification, without id.
-```
-
-Both classes are extensible through symbol-named methods:
-
-| Method                      | Side   | Purpose                                                        |
-| --------------------------- | ------ | -------------------------------------------------------------- |
-| `[kSerialize](message)`     | Both   | Returns `{ message, transferList }` before a message is posted |
-| `[kDeserialize](message)`   | Both   | Applied to every received message                              |
-| `[kRequest](type, payload)` | Client | Sends a request and resolves with its result                   |
-| `[kHandle](message, peer)`  | Server | Dispatches a request by type and returns its result            |
-
-A custom operation is an additional message type agreed on by a Client subclass and a Server subclass:
-
-```ts
-class ResponseClient extends Client {
-  findVariant(request) {
-    return this[kRequest]("response-cache.find-variant", { request });
-  }
-}
-
-class ResponseServer extends Server {
-  [kHandle](message, peer) {
-    if (message.type === "response-cache.find-variant") {
-      return this.#findVariant(message.request);
-    }
-
-    return super[kHandle](message, peer);
-  }
-}
-```
-
-A request with an unknown type fails with `MEMORIA_UNKNOWN_MESSAGE`.
-
-Structured cloning preserves an error's name, message, stack, and cause, but not additional properties. Error messages therefore carry the stable code explicitly, and the Client rebuilds an error exposing the same code.
-
-## Client interface
-
-The following TypeScript declarations describe the contract implemented by `Client`.
+Application code uses the cache through a `Client`. Every operation is asynchronous, also when the Client and the Server are on the same thread.
 
 ```ts
 export type TagFilter = readonly (string | readonly string[])[];
@@ -226,111 +268,283 @@ export interface CacheAPI<T = unknown> {
 }
 ```
 
-All operations are asynchronous in every arrangement; there are no synchronous variants.
+### Time to live
 
-### Reads and enumeration
+An entry goes through up to three phases:
 
-`get()` returns the value and metadata, or `undefined` when the entry is missing, expired, or stale without `allowStale: true`.
+```text
+written              staleAt              expiresAt
+   |------ fresh ------|------ stale ------|   gone
+           ttl                staleTtl
+```
 
-`list()`, `listByTags()`, and `children()` return identifiers by default. With `withValues: true`, they return complete entries. Enumeration includes fresh and stale entries; `expired: true` also includes expired entries that have not been removed yet. Each of these methods is a single request with a single response.
+- While **fresh**, `get()` returns it.
+- While **stale**, `get()` returns it only when called with `allowStale: true`. This lets an application keep serving an old value while it computes a new one.
+- Once **expired**, no read returns it. The entry is physically removed some time later.
 
-`children()` returns direct children by default. `recursive: true` traverses all descendants, deduplicating identifiers and excluding the starting identifier.
+Both durations are in milliseconds and are given to `set()`. When `ttl` is omitted, the Server's default is used. When `staleTtl` is omitted, the Server's default is used, or zero. `staleTtl: 0` means there is no stale phase. `ttl: 0` means the entry is persistent, which is also what happens when neither the call nor the Server sets a time to live.
 
-Tag filters select the union of outer terms and the intersection within each nested group:
+### Reading
+
+`get()` returns the entry, with its value and metadata. It returns `undefined` when the entry does not exist, has expired, or is stale and `allowStale` was not set.
+
+### Listing
+
+Three methods return several entries at once:
+
+- `list()` returns every entry.
+- `listByTags()` returns the entries matching a tag filter.
+- `children()` returns the entries that name a given identifier as parent. With `recursive: true` it returns all descendants, each one once, without the starting identifier.
+
+By default they return identifiers only. With `withValues: true` they return complete entries. Fresh and stale entries are both included. With `expired: true`, expired entries that have not been removed yet are included too.
+
+A tag filter is a list. Its items are alternatives, and an item that is itself a list requires all of its tags:
 
 ```ts
 client.listByTags(["a", "b"]); // Entries with a or b.
 client.listByTags([["a", "b"]]); // Entries with both a and b.
 ```
 
-An empty filter selects nothing; empty inner groups also select nothing.
+An empty filter matches nothing, and so does an empty inner list.
 
-Iterators default to `batchSize: 10` and `offset: 0`. Iteration is stateless: the Client requests one batch at a time, each request carrying its offset and batch size, and the Server keeps no cursor between batches. Nothing needs to be released when an iteration is abandoned or its Client disappears. Each batch restarts the traversal and skips the offset, so a complete iteration costs more than a single listing.
+Results are ordered by `updatedAt`, from the least recently written to the most recently written, so a rewritten entry moves to the end. The exception is recursive `children()`: each level is ordered, but the result as a whole is not.
 
-Enumeration returns entries by ascending `updatedAt`, from the least recently written to the most recently written. This holds for `list()`, `listByTags()`, direct `children()`, and their iterators. Recursive `children()` follows traversal order: each level is ordered by `updatedAt`, but the complete result is not globally sorted.
+Each method also has an iterator variant for large results. An iterator asks the Server for one batch at a time, 10 entries by default, starting at `offset`. The Server remembers nothing between batches, so an abandoned iteration leaves nothing to clean up. The cost is that every batch starts the search again and skips what was already returned. Iterating over everything is therefore more expensive than one listing.
 
-Listing remains a debugging-oriented, best-effort operation: there is no snapshot, and concurrent changes can cause omissions or duplicates. A replaced entry moves to the end of the order. Recursive traversal still tracks visited identifiers to terminate safely.
+Listing exists mainly for debugging and management. It is not a consistent picture of the cache: entries written or deleted while it runs can be missed or returned twice.
 
-### Writes
+### Writing
 
-`set()` replaces an entry completely. Omitted tags and parents become empty arrays. The Server removes the entry's own identifier and duplicates from `parentIds` before anything else, so an entry is never its own parent. Omitted `ttl` uses the Server default; `staleTtl` uses the configured default, or zero. Without a configured time to live, entries are persistent.
+`set()` writes an entry. It always replaces the entry completely: tags and parents that are not passed again are dropped.
 
-For an existing entry, the default sequence is:
+Writing an identifier for the first time stores the entry and emits a `create` event. Writing an identifier that already exists is a rewrite, and it goes through more steps:
 
-1. Read the previous metadata, retaining its `createdAt`.
-2. Invoke the protected deletion path with reason `replace`, which deletes the previous entry and all its descendants.
-3. Await deletion and the identified dependent cascade.
-4. Bound the new expiration by the entry's existing parents.
-5. Write the replacement value, metadata, and indexes.
-6. Emit `update` after the write completes.
+![set() on an existing entry](diagrams/replacement.png)
 
-The previous metadata read in the first step decides the event: `update` when an entry existed, `create` otherwise.
+1. The Server reads the metadata of the existing entry and keeps its `createdAt`.
+2. It deletes the existing entry and all its descendants, and waits for that to complete.
+3. It limits the new expiration to that of the entry's existing parents.
+4. It writes the new value, metadata, and indexes.
+5. It emits `update`.
 
-Replacement always deletes descendants; there is no way to replace an entry while keeping its children. Applications that need to change data without invalidating dependents keep that data in a separate entry and use the parent only as a grouping node. A parent does not even need to be written: children can declare it, and deleting its identifier still deletes them.
+Whether the event is `create` or `update` depends only on what the first step found.
 
-First writes do not delete or cascade, and emit `create`. Updates retain `createdAt`; new entries receive the current timestamp. Every write sets `updatedAt` to the current timestamp.
+A rewrite always deletes the descendants. There is no way to rewrite an entry and keep its children. An application that needs to change some data without invalidating what depends on it keeps that data in a separate entry and uses the parent only as a group name. The parent does not even need to be written.
 
-Protected operations may be asynchronous, so replacement is not atomic. Readers may observe a miss between deletion and publication. Concurrent operations are best-effort: the last write applied by the Server wins among writes, and concurrent deletion can remove a newly written entry.
+A rewrite is not atomic. A reader can get a miss between the deletion and the new write. Among concurrent writes, the last one applied by the Server wins, and a concurrent deletion can remove an entry that was just written.
+
+### Deleting
+
+`delete()` removes an entry and all its descendants, together with their parent and tag references. It is always recursive: a child that survives its deleted parent is exactly the outdated data that dependencies exist to prevent.
+
+Deleting an identifier that does not exist is not an error, and it still deletes the entries that name that identifier as parent.
+
+`delete()` is also how invalidation is done. There is no separate operation for it.
+
+### The expiration bound
+
+A parent limits the expiration of its descendants, so that nothing outlives what it depends on. When an entry is written, its `expiresAt` is the earliest among the one it asked for and the `expiresAt` of each parent that exists at that moment.
+
+| Situation | Result |
+| --- | --- |
+| The parent is persistent | No limit |
+| The parent does not exist yet | No limit for now |
+| The entry is persistent and a parent expires | The entry expires with that parent |
+| A parent is written for the first time and children already name it | The children are limited, and so are their own descendants. Entries that had no expiration can receive one |
+
+Three things are worth knowing:
+
+- Only `expiresAt` is limited. `staleAt` is left alone and can end up later than `expiresAt`, which is harmless because the entry is gone by then.
+- The time to live that was originally asked for is not remembered, so a limit is never lifted later.
+- The bound is best-effort. An entry written while its parent is changing can escape it, and then lives until its own expiration.
+
+Because of the bound, expiration never cascades. When an entry expires, its descendants have already expired or expire at the same moment by themselves. Becoming stale deletes nothing either, and tags never spread an expiration.
+
+### Changing an expiration
+
+`updateValidity()` changes the `expiresAt` of an existing entry without rewriting it, and therefore without deleting its descendants. It takes a timestamp, or `null` for no expiration. Calling it for an entry that does not exist is not an error.
+
+What happens depends on the direction:
+
+- **Lowering** also lowers the descendants that would otherwise outlive the entry. A descendant that already expires early enough is left alone, and so is everything below it.
+- **Raising** never goes beyond the entry's existing parents, and `null` is accepted only when all of them are persistent. Descendants are not touched: they keep the expiration they have.
+
+`staleAt` and `updatedAt` do not change. Since `staleAt` stays where it was, extending an entry lengthens only its stale phase.
+
+Every entry whose expiration actually changes emits `updateValidity`, including the descendants that were lowered.
 
 ### Capacity
 
-`maxEntries` optionally bounds the number of stored entries. It is unlimited by default, and the application is responsible for estimating the memory its entries require.
+`maxEntries` limits how many entries a Server holds. By default there is no limit, and the application is responsible for estimating how much memory its entries need.
 
-The following applies without a Storage; with one, `maxEntries` bounds only the local copy, as described in the Storage section.
+Nothing is evicted to make room. When the cache is full, `set()` for a new identifier fails with `MEMORIA_FULL`. Before failing, the Server removes the entries that have expired but have not been cleaned up yet. Rewriting an existing entry always works, since it does not add to the count. Parents that are named but do not exist are not counted.
 
-There is no eviction. When the cache is full, `set()` for a new identifier fails with `MEMORIA_FULL`. Before rejecting, the Server removes entries that have already expired but have not been cleaned up yet. Replacing an existing entry is always allowed, since it does not increase the count. Parents that are declared but absent do not count as entries.
+With a Storage this is different: see [Storage](#storage).
 
-### Deletion and dependencies
+### Events
 
-`delete()` is always recursive. It deletes the target and all reachable descendants, cleaning parent and tag references. There is no non-recursive deletion: a child surviving its deleted parent is exactly the stale data that dependencies exist to prevent.
+A Client can be told when the cache changes:
 
-An absent target is not an error. Deletion can still traverse children of an absent parent. Every traversal shares a visited-identifier set, tolerating cycles and multiple paths to the same entry.
+```ts
+export interface CacheEvent {
+  type: "create" | "update" | "updateValidity" | "delete" | "expire";
+  id: string;
+  source: string;
+}
 
-There is no separate invalidation operation: deletion is the invalidation path. Explicit deletion and replacement use the same overridable operations. A completed deletion awaits the cascade over the dependents it identified, without promising a transactional snapshot.
+export type CacheListener = (event: CacheEvent) => void;
+export type Unsubscribe = () => void;
+```
 
-### Freshness and expiration
+| Event | Emitted when |
+| --- | --- |
+| `create` | An entry was written and none existed with that identifier |
+| `update` | An existing entry was rewritten |
+| `updateValidity` | The expiration of an entry changed without a rewrite, on request or because of the bound |
+| `delete` | An entry was deleted, directly or as a descendant |
+| `expire` | An expired entry was removed. Only without a Storage |
 
-Durations are milliseconds:
+One removal emits one event. Some cases are worth spelling out:
 
-- `ttl: 0` means no expiration and no stale transition.
-- Otherwise, `staleAt` is publication time plus `ttl`.
-- `expiresAt` is `staleAt` plus the additional `staleTtl` window.
-- `staleTtl: 0` means no stale window.
+- A rewrite emits `delete` for each deleted descendant and then one `update` for the entry. The entry itself emits no `delete`.
+- Each expired entry emits its own `expire`. Since expiration deletes no descendants, it emits no `delete`.
+- An event is emitted when its own change has been applied. It does not mean that the whole cascade it belongs to has finished.
 
-Reads enforce expiration immediately, independently of physical cleanup, which may run later.
+`source` says who caused the change. Every Client and every Server has an identity that is unique for its lifetime, available as `id`. A change requested by a Client carries that Client's identity, and an expiration carries the Server's. A Client also receives the events of its own changes. A listener that does not want them compares `event.source` with `client.id`.
 
-### Expiration bound
+Events are information only. A receiver is never expected to delete anything in response: the operation that made the change has already taken care of the descendants.
 
-A parent bounds the expiration of its descendants, so that nothing outlives what it depends on:
+Two things can be said about order:
 
-- When an entry is written, its `expiresAt` is the earliest among the requested one and the `expiresAt` of each parent that exists at that moment.
-- A persistent parent imposes no bound. A parent that does not exist yet imposes none either: its future children can request any time to live.
-- A persistent entry with an expiring parent becomes expiring.
-- When a parent is written for the first time and children already declare it, it bounds them, and through them their own descendants, recursively. This can impose an expiration on entries that had none.
-- The earliest expiration always wins, at every level.
+- The Server sends the events of a change before the answer to that change, on the same channel. When `await client.set()` resolves, the listeners of that Client have already seen the `create` or `update`.
+- Across Clients there is no common order. Each one can see the same events at a different time.
 
-`staleAt` is not adjusted. It can end up later than `expiresAt`, which is harmless because the entry is removed first.
+## Inside a process
 
-The originally requested time to live is not retained, so a bound is never lifted afterwards. Replacing a parent deletes its descendants anyway.
+This part describes how Clients and the Server find each other, what they exchange, and what happens when one of them stops.
 
-`updateValidity()` changes the expiration of an existing entry without replacing it, and therefore without deleting its descendants. `expiresAt` is a timestamp in Unix milliseconds, or `null` for no expiration. An absent entry is not an error. `staleAt` is not changed, so extending an entry lengthens only its stale window.
+### Options
 
-The Server compares the requested expiration with the current one and dispatches to one of two protected operations, which a specialization can also call directly:
+```ts
+export interface ServerOptions {
+  name?: string;
+  ttl?: number;
+  staleTtl?: number;
+  maxEntries?: number;
+  expirationResolution?: number;
+  storage?: Storage;
+}
 
-- `[kLimitValidity](id, expiresAt, context)` lowers it, and then lowers the descendants that would otherwise outlive the entry, recursively. A descendant that already expires no later is left unchanged and is not traversed further. The traversal carries the shared context described in the protected extension model. The default write path uses this operation to apply the bound.
-- `[kExtendValidity](id, expiresAt)` raises it, never beyond the entry's existing parents. Descendants are not touched: they keep the expiration they already have.
+export interface ClientOptions {
+  name?: string;
+  serverThreadId?: number;
+  port?: MessagePort;
+  connectTimeout?: number;
+  requestTimeout?: number;
+}
+```
 
-`[kExtendValidity]()` also accepts `null`, which makes the entry persistent when all its existing parents are. Both compare the requested expiration with the current one and do nothing when the entry would move in the wrong direction. Neither operation changes `updatedAt`. Every entry whose expiration actually changes emits `updateValidity`, including the descendants lowered by `[kLimitValidity]()`. With a Storage, the event also makes the other Servers drop their local copy of the entry, which they reload on their next read.
+A Server holds exactly one cache. An application that needs several caches creates several Servers, on the same thread or on different ones, and tells them apart by `name`, which defaults to `'default'`. A Client finds its Server through `name` and `serverThreadId`, which defaults to `0`, the main thread.
 
-The bound is best-effort like everything else. An entry written while its parent is changing can escape it and survive until its own expiration.
+Memoria never creates threads. The application creates the Server on the thread it wants.
 
-Because of the bound, expiration never cascades: when an entry expires, its descendants have expired already or expire at the same instant by themselves. Neither entering the stale window nor final expiration triggers a deletion cascade. Tags never propagate expiration.
+### Connecting
 
-## Protected extension model
+The Client opens the connection during `client.initialize()`:
 
-Policy lives in the Server. Each cache operation is implemented by a symbol-named Server method, invoked by the default `[kHandle]` for the corresponding message type. Every default helper that participates in policy, traversal, or data access is also symbol-addressable and overridable.
+1. It creates a `MessageChannel` and sends one of its two ports to the Server's thread with `postMessageToThread()`. The message carries the cache name and the Client's identity.
+2. The Server listens for the process `workerMessage` event. It accepts the messages with its own name and ignores the others.
+3. The Server answers on the received port with its own identity. This completes the handshake, and also reveals a port that is not attached to a Server.
 
-Symbols are declared in their owning modules and exported through the package entry points. They act as protected/friend members by convention, rather than using JavaScript private methods or TypeScript access restrictions.
+The result is a star: each Client has one private channel to the Server, and Clients never talk to each other.
+
+A Client on the Server's own thread does exactly the same. The message is delivered locally and both ports live on that thread. There is no separate in-thread implementation, so behavior, copying, and extension points are identical in both cases.
+
+A Client can start before its Server is ready. `client.initialize()` retries until `connectTimeout` elapses and then fails with `MEMORIA_CONNECT_FAILED`.
+
+An application that prefers to manage ports itself calls `server.connect()`, which returns a `MessagePort`, delivers it in any way it likes, and passes it to the Client as the `port` option. The same handshake runs on that port, and `name` and `serverThreadId` are not used.
+
+This mechanism requires Node.js `>= 22.22.0 || >= 24.6.0`.
+
+### Messages
+
+Every message is a plain object with a `type`. A request carries an `id`, and its answer carries the same one.
+
+```ts
+{ type: 'plt.memoria.get', id: 42, ...payload }     // Request.
+{ type: 'plt.memoria.response', id: 42, result }    // Successful response.
+{ type: 'plt.memoria.error', id: 42, error }        // Failed response.
+{ type: 'plt.memoria.event', event }                // Event, without id.
+```
+
+A request with an unknown type fails with `MEMORIA_UNKNOWN_MESSAGE`.
+
+When an error is copied between threads, its name, message, stack, and cause survive, but additional properties do not. Error messages therefore carry the error code explicitly, and the Client rebuilds an error with the same code.
+
+Events travel on the same channels. The Server sends them only to the Clients that have listeners: a Client tells the Server when its first listener is added and when its last one is removed. No broadcast channel is involved.
+
+### Lifecycle
+
+Both classes are started with `initialize()` and stopped with `close()`.
+
+**Server**
+
+- `initialize()` starts removing expired entries and starts accepting connections. With a Storage, it also initializes the Storage.
+- Before `initialize()` completes, the Server does not listen for connections. A Client keeps retrying, as described above. A direct call to `server.connect()` fails with `MEMORIA_NOT_INITIALIZED`.
+- `close()` is called by the code that created the Server. It stops accepting requests, stops removing expired entries, completes the operations in progress, and closes every channel. Connected Clients see a disconnection.
+- A Server does not close when its last Client disconnects. New Clients can still connect.
+- A Server keeps its thread alive until it is closed. Otherwise a worker that only hosts a Server would exit immediately.
+
+**Client**
+
+- `initialize()` connects to the Server.
+- `close()` rejects new operations, waits for the answers still in progress, and closes its own channel. Neither the Server nor the other Clients are affected.
+- A Client does not keep its thread alive. Its channel holds the thread only while requests are pending, and a registered listener alone does not prevent the process from exiting.
+
+**Both**
+
+- `initialize()` must be awaited before any other operation. Concurrent calls share one promise, and calling it again after success does nothing. After a failure, `initialized` stays false and the call can be retried.
+- `close()` can be called several times and always returns the same promise. A closed instance cannot be reopened. If `close()` is called while `initialize()` is still running, the two are coordinated so that nothing acquired in the meantime is left open.
+
+### When something stops
+
+| What happens | Effect |
+| --- | --- |
+| The Server stops, or its thread exits | The Client notices the closed channel. Pending requests fail with `MEMORIA_DISCONNECTED`, disconnect listeners are called, and the Client is closed for good: later operations fail with `MEMORIA_CLOSED` |
+| A Client stops, or its thread exits | The Server notices the closed channel and forgets that Client and its subscription. Changes already received from it are completed, cascades included, and their answers are discarded |
+| An operation fails in the Server | The Server answers with an error, and the Client call rejects with the same code |
+| The Server is alive but does not answer | The channel stays open, so requests would wait forever. `requestTimeout` optionally limits the wait and is off by default. A request that times out fails with `MEMORIA_TIMEOUT`, and its change may still have been applied |
+
+There is no automatic reconnection. Without a Storage the data is lost with the Server anyway, so the application creates a new Client once a Server is available again.
+
+```ts
+export type DisconnectListener = (error: Error) => void;
+```
+
+### Removing expired entries
+
+This applies without a Storage. With one, the Storage removes expired entries by itself and the Server runs no timer.
+
+Reads refuse expired entries immediately. Physically removing them is a separate, later step, and works like this:
+
+- The Server keeps a single timer, set to the nearest expiration among its entries. It does not poll, and when no entry expires there is no timer at all.
+- When the timer fires, the Server removes a limited batch of expired entries and sets the timer again. If more entries are due, it continues on a later turn of the event loop, so that Client requests are not kept waiting.
+- Before removing an entry, the Server checks its metadata again, because the entry may have been renewed in the meantime.
+- Only that entry is removed. Its descendants are not searched for: because of the expiration bound they are due at the same time or earlier, and are removed as entries of their own.
+
+`expirationResolution`, in milliseconds, is the granularity of the timer. Expirations closer together than this are handled by the same firing, which avoids one timer per entry.
+
+The consequence is that `expiresAt` is the earliest moment at which an entry can be removed, not the moment at which it is removed. Removal, and the `expire` event, can be late by `expirationResolution`, plus whatever delay a busy Server thread adds to its timers. That delay has no fixed limit.
+
+Removal is best-effort and can be repeated safely. An entry renewed just after the check can still be removed.
+
+## Extending the Server
+
+Behavior is customized by subclassing `Server`. The rules live there and nowhere else: a Client subclass can add operations or adapt messages, but it does not decide what the cache does.
+
+### Overriding an operation
+
+Each cache operation is a Server method named by a symbol. The methods are `kInitialize`, `kClose`, `kGet`, `kSet`, `kDelete`, `kList`, `kListByTags`, `kChildren`, `kLimitValidity`, `kExtendValidity`, and `kPublish`. The helpers they rely on for rules, traversal, and data access can be overridden in the same way.
 
 ```ts
 export const kGet = Symbol('plt.memoria.server.get')
@@ -341,9 +555,50 @@ export const kGet = Symbol('plt.memoria.server.get')
 }
 ```
 
-The Server exposes `kInitialize`, `kClose`, `kGet`, `kSet`, `kDelete`, `kList`, `kListByTags`, `kChildren`, `kLimitValidity`, `kExtendValidity`, and `kPublish`, in addition to the protocol methods. Enumeration methods receive the offset and limit of the requested batch. Code running on the Server's thread that needs the public interface uses a Client.
+Symbols are used as a convention for "protected": the methods are not part of the public interface, yet a subclass in another package can reach them. They are declared in the modules that own them and exported from the package entry points.
 
-Every operation that can traverse dependencies carries a shared traversal context:
+A few of these methods deserve a note:
+
+- The listing methods receive the offset and the size of the requested batch.
+- `[kPublish](event)` sees every event. Overriding it lets a subclass observe or extend what is published without needing a Client.
+- `[kLimitValidity](id, expiresAt, context)` and `[kExtendValidity](id, expiresAt)` are the two halves of `updateValidity()`, which picks one after comparing the requested expiration with the current one. A subclass can call them directly. Each does nothing when asked to move an expiration in the wrong direction. The Server itself uses `[kLimitValidity]()` to apply the expiration bound when an entry is written.
+
+Code on the Server's thread that needs the public interface simply uses a Client.
+
+### Adding an operation
+
+A new operation is a new message type that a Client subclass sends and a Server subclass handles:
+
+```ts
+class ResponseClient extends Client {
+  findVariant(request) {
+    return this[kRequest]("response-cache.find-variant", { request });
+  }
+}
+
+class ResponseServer extends Server {
+  [kHandle](message, peer) {
+    if (message.type === "response-cache.find-variant") {
+      return this.#findVariant(message.request);
+    }
+
+    return super[kHandle](message, peer);
+  }
+}
+```
+
+Four methods make up the protocol:
+
+| Method                      | Side   | Purpose                                                        |
+| --------------------------- | ------ | -------------------------------------------------------------- |
+| `[kRequest](type, payload)` | Client | Sends a request and resolves with its result                   |
+| `[kHandle](message, peer)`  | Server | Dispatches a request by type and returns its result            |
+| `[kSerialize](message)`     | Both   | Returns `{ message, transferList }` before a message is posted |
+| `[kDeserialize](message)`   | Both   | Applied to every received message                              |
+
+### Following dependencies
+
+Operations that walk from an entry to its descendants share a small object, the traversal context:
 
 ```ts
 export interface TraversalContext {
@@ -368,35 +623,31 @@ export interface TraversalContext {
 ): Promise<ListItem<T, ChildrenOptions>[]>
 ```
 
-The context is created once per flow, by the operation that starts it, and passed unchanged to every nested call. `target` is the identifier the flow started from. `visited` holds the identifiers already processed: a call for an identifier it contains returns immediately, which is what makes every traversal terminate on cycles and on multiple paths to the same entry. No recursive operation exists without a context.
+The operation that starts a walk creates the context once and passes it unchanged to every nested call.
 
-| Reason | Flow | Traverses descendants |
-| --- | --- | --- |
-| `delete` | Explicit deletion | Yes |
-| `replace` | Deletion of the previous entry during `set()` | Yes |
-| `expire` | Removal of an expired entry, without a Storage | No |
-| `limit` | Lowering of an expiration through `[kLimitValidity]()` | Yes, while a descendant expires later |
-| `children` | `children()` with `recursive: true` | Yes |
+- `target` is the identifier the walk started from.
+- `visited` holds the identifiers already handled. A call for an identifier that is already there returns immediately. This is what makes a walk end when there are cycles, or several paths to the same entry.
+- `reason` says why the walk is happening.
 
-With reason `delete` or `replace`, descendant calls dispatch through the overridable deletion method. A specialization can select additional dependents through `[kListByTags]()` and traverse them in the same flow. No complete dependency graph needs to be computed during writes.
+| Reason     | Started by                                   | Walks descendants                      |
+| ---------- | -------------------------------------------- | -------------------------------------- |
+| `delete`   | `delete()`                                   | Yes                                    |
+| `replace`  | `set()` on an existing entry                 | Yes                                    |
+| `expire`   | Removal of an expired entry, without Storage | No                                     |
+| `limit`    | `[kLimitValidity]()`                         | Yes, while a descendant expires later  |
+| `children` | `children()` with `recursive: true`          | Yes                                    |
 
-Reason `replace` is used when `set()` replaces an existing entry. It behaves like `delete`, except that the default implementation emits no `delete` event for `target`: its replacement is announced by `update`. Descendants still emit `delete`.
+`replace` behaves like `delete` with one difference: no `delete` event is emitted for `target`, because its rewrite is announced by `update`. Descendants still emit `delete`.
 
-With reason `expire`, the default implementation removes only that entry and does not traverse descendants, which expire by themselves. This reason is used only without a Storage.
+During `delete` and `replace`, each descendant goes through `[kDelete]()` again, so an override sees every entry. An override can also select more entries to delete, for example through `[kListByTags]()`, and walk them with the same context. This is how a subclass implements invalidation by tag. The Server never has to compute a complete dependency graph when entries are written.
 
-Client subclasses add operations or adapt messages; they do not define policy.
+Deletion completes even when no Client is listening for events.
 
 ## Storage
 
-By default a Server is the authoritative, in-memory holder of its cache. The application can opt into sharing the cache with other processes and hosts by passing a Storage:
+A Storage lets Servers in different processes share one cache. It is passed as an option rather than built as a Server subclass, so any Storage works with any Server subclass.
 
-```ts
-const server = new Server({
-  storage: new ValkeyStorage({ prefix: "responses" }),
-});
-```
-
-Storage is an option rather than a Server subclass, so it combines with any specialization of `Server`. Clients are unaffected: they still talk only to their Server, and only the Server talks to the Storage.
+The division of work is simple: **the Server decides, the Storage executes**. The Storage is asked to do one small thing to one entry at a time. It never reads parents, never walks descendants, and never applies a rule.
 
 ```ts
 export type StorageEvent =
@@ -444,123 +695,48 @@ export interface Storage<T = unknown> {
 }
 ```
 
-The Server keeps all policy and drives the Storage through this contract, so any Storage works with any specialization of `Server`. The Storage only executes primitives, each on a single entry:
+### What each method does
 
-- `get()` returns an entry, or `undefined` when it is absent. Without `withValue`, the value is not loaded and only metadata is returned. The Server applies freshness rules to the result.
-- `set()` writes a complete entry and its index references. The Server has already bounded `expiresAt` and removed the previous entry; the Storage does not read parents or cascade.
-- `delete()` removes one entry and its index references. It does not traverse descendants: the Server invokes it for each entry of the cascade. An absent entry is not an error.
-- `updateValidity()` sets the expiration of an existing entry and of its index references to the given value, unconditionally, and does nothing when the entry is absent. `null` makes the entry persistent. Whether an expiration must be lowered or raised, by how much, and on which descendants, is decided by the Server, which reads the current expirations first.
-- `list()`, `listByTags()`, and `children()` return one batch, ordered by ascending `updatedAt`: identifiers, or complete entries with `withValues`. `children()` returns direct children only, also for an absent parent; recursion stays in the Server.
-- `publish()` forwards an event of this Server's own mutations to the other Servers sharing the cache. The Server invokes it from `[kPublish]()` only for events it originated, never for events received through the listener, so nothing is republished.
+| Method | What the Storage does | What the Server has already done, or does afterwards |
+| --- | --- | --- |
+| `get()` | Returns one entry, or `undefined`. Without `withValue` it returns metadata only and does not load the value | Decides whether the entry is fresh, stale, or expired |
+| `set()` | Writes one complete entry and its index references | Has limited `expiresAt` and deleted the previous entry |
+| `delete()` | Removes one entry and its index references. A missing entry is not an error | Calls it once for each entry of the cascade |
+| `updateValidity()` | Sets the expiration of one entry and of its index references to the given value, whatever the current one is. `null` makes the entry persistent. Does nothing when the entry is missing | Has read the current expirations and decided whether to lower or raise, by how much, and on which descendants |
+| `list()`, `listByTags()`, `children()` | Return one batch ordered by `updatedAt`: identifiers, or complete entries with `withValues`. `children()` returns direct children only, also for a parent that does not exist | Handles recursion |
+| `publish()` | Forwards an event to the other Servers that share the cache | Calls it from `[kPublish]()` only for changes it made itself, never for events it received, so nothing is published twice |
 
-The Server initializes its Storage during `initialize()` if it is not initialized yet, and closes it during `close()`.
+The Server initializes the Storage during its own `initialize()`, unless it is already initialized, and closes it during `close()`. A Storage operation that fails makes the Client's operation fail with `MEMORIA_STORAGE_ERROR`.
 
-The Storage notifies the Server through the listener registered with `subscribe()`. The Server registers it before initializing the Storage, so no entry is cached locally while its changes could go unnoticed.
+Storage implementations are separate entry points of the package, and they load their driver with `await import()` during `initialize()`. Importing Memoria therefore never loads a driver. A driver that is not installed makes initialization fail with `MEMORIA_MISSING_DEPENDENCY`.
 
-- `create`, `update`, `delete`, `updateValidity`: another Server applied that mutation. The Server drops its local copy of the entry and delivers the event to its subscribed Clients.
-- `invalidate`: the local copy of that entry is no longer reliable, for a reason the Storage cannot qualify. The Server drops it and delivers nothing to Clients. A `null` identifier invalidates the entire local copy.
+### What the Storage tells the Server
 
-Storage implementations live in separate entry points and load their dependencies lazily with `await import()` during `initialize()`. Importing Memoria never loads a storage driver, and a missing driver fails initialization with `MEMORIA_MISSING_DEPENDENCY`.
+The Server registers a listener with `subscribe()`. It does so before initializing the Storage, so that it never keeps a local copy of an entry whose changes it could miss.
 
-With a Storage configured, the Server's behavior changes as follows:
+| Event | Meaning | What the Server does |
+| --- | --- | --- |
+| `create`, `update`, `delete`, `updateValidity` | Another Server made that change | Drops its local copy of the entry and passes the event to its Clients |
+| `invalidate` | The local copy of an entry can no longer be trusted, and the Storage cannot say why. With a `null` identifier, this applies to the whole local copy | Drops the local copy and tells Clients nothing |
 
-- **Source of truth.** The Storage holds the cache. The Server's memory becomes a local copy of the entries it has read or written.
-- **Reads.** `get()` is served from the local copy and falls back to the Storage on a local miss.
-- **Enumeration.** `list()`, `listByTags()`, and `children()` always query the Storage, because other processes write to it and local indexes would be incomplete.
-- **Writes and deletions.** They are applied to the Storage, then to the local copy. Cascades still run in the Server through the protected deletion flow, invoked for every descendant exactly as without a Storage.
-- **Capacity.** `maxEntries` bounds only the local copy and is local to the process. When the local copy is full, writes still reach the Storage and the entry is simply not retained locally. `MEMORIA_FULL` is never raised.
-- **Expiration.** The Storage removes expired entries by itself. The Server runs no expiration timer for shared data and expiration emits no event: no `expire` is delivered and the protected deletion flow is not invoked with reason `expire`. Reads still enforce expiration immediately.
-- **Notifications.** Events originating in other processes reach the Server through the Storage listener described above. The Server drops its local copy of the affected entry and delivers the event to its subscribed Clients. It does not start a cascade or republish the event.
-- **Clocks.** Timestamps come from each Server's local clock. Clock differences between hosts shift freshness and expiration by the same amount, which is part of the best-effort contract.
+In both cases the Server does not delete descendants and does not publish anything again. The Server that made the change has already done that.
 
-Storage failures reject the affected operation with `MEMORIA_STORAGE_ERROR`.
+### How the Server changes with a Storage
 
-## Lifecycle
-
-### Server
-
-- `initialize()` starts expiration processing and begins listening for connect messages.
-- Before it completes, the Server does not listen for `workerMessage`, so connect messages are not received: the Client keeps retrying and fails with `MEMORIA_CONNECT_FAILED` if `connectTimeout` elapses first. The manual `server.connect()` is a direct call and fails with `MEMORIA_NOT_INITIALIZED`.
-- `close()` is explicit and belongs to the code that created the Server. It stops accepting requests, stops expiration processing, completes operations in progress, and closes every port. Connected Clients observe a disconnection.
-- A Server does not close when its last Client disconnects; new Clients can still connect.
-- A Server keeps its thread alive until it is closed. Otherwise a worker hosting only a Server would exit immediately.
-
-### Client
-
-- `initialize()` performs the connection handshake described above.
-- `close()` closes only its own port. It rejects new operations, awaits responses in progress, and then closes. It affects neither the Server nor other Clients.
-- A Client does not keep its thread alive by itself: its port holds the thread only while requests are pending. A registered listener alone does not prevent the process from exiting.
-
-### Common rules
-
-Callers must await `initialize()` before other operations. Concurrent initialization calls share one promise; successful repeated calls are no-ops. A failed initialization leaves `initialized` false and may be explicitly retried.
-
-`close()` is idempotent and shares its completion promise. An instance cannot be reopened. Shutdown coordinates with initialization already in progress so that newly acquired resources are not leaked.
-
-## Failures
-
-**The Server stops or its thread exits.** The Client detects the closed port. Every pending request fails with `MEMORIA_DISCONNECTED`, disconnect listeners are invoked, and the Client becomes permanently closed: later operations fail with `MEMORIA_CLOSED`. There is no automatic reconnection. The data is lost with the Server, so the application creates a new Client once a Server is available again.
-
-```ts
-export type DisconnectListener = (error: Error) => void;
-```
-
-**A Client stops or its thread exits.** The Server detects the closed port and removes that peer and its subscription. Mutations already received from it are completed, including their cascades; their responses are discarded.
-
-**An operation fails in the Server.** The Server answers with an error message, and the corresponding Client call rejects with the same stable code.
-
-**The Server is alive but does not answer.** The port stays open, so requests would remain pending. `requestTimeout` optionally bounds the wait; it is disabled by default. An expired request fails with `MEMORIA_TIMEOUT`, and its mutation may still have been applied.
-
-## Notifications
-
-```ts
-export interface CacheEvent {
-  type: "create" | "update" | "updateValidity" | "delete" | "expire";
-  id: string;
-  source: string;
-}
-
-export type CacheListener = (event: CacheEvent) => void;
-export type Unsubscribe = () => void;
-```
-
-- `create`: an entry was written and none existed with that identifier.
-- `update`: an existing entry was replaced.
-- `updateValidity`: the expiration of an existing entry was changed without replacing it, explicitly or by the expiration bound.
-- `delete`: an entry was removed explicitly or through a dependent cascade.
-- `expire`: an entry was removed because of final expiration. It is emitted only without a Storage.
-
-A removal emits one event. Each expired entry emits its own `expire`; expiration deletes no descendants, so it emits no `delete`. Events follow the corresponding applied mutation; an individual event does not imply completion of the entire cascade. A replacement emits `delete` for each removed descendant, followed by one `update` for the entry. The replaced entry itself emits no `delete`, because its deletion flow runs with reason `replace`.
-
-Notifications describe changes; receivers do not execute cascades in response. The Server's mutation path owns propagation.
-
-The Server delivers events directly on the Client ports. No broadcast channel is involved.
-
-- Events are sent only to subscribed Clients. A Client tells the Server when its first listener is registered and when its last one is removed, and dispatches received events to its own listeners.
-- `source` identifies the origin of the mutation. Each Client and each Server has a unique identity for its lifetime, exposed as `id`. Mutations requested by a Client carry that Client's identity; expirations carry the Server's.
-- A Client also receives events for its own mutations. Listeners that do not want them compare `event.source` with `client.id`.
-- The Server sends the events of a mutation before the response to that mutation. Both travel on the same port, so when `await client.set()` resolves, that Client's listeners have already observed the `create` or `update`.
-- There is no ordering guarantee across Clients: each port has its own order, and different Clients can observe events at different times.
-
-Every event passes through `[kPublish](event)` on the Server. A Server subclass can override it to observe or extend publication without a Client. Mutation paths remain responsible for completing their identified cascades even when no Client is subscribed.
-
-## Expiration processing
-
-This section applies without a Storage. With one, the Storage removes expired entries by itself and the Server runs no timer.
-
-The Server does not poll at a fixed interval. It keeps a single timer armed on the nearest final expiration among its entries. When the timer fires, the Server processes a bounded batch of due entries and rearms the timer on the next expiration. If more entries are due than one batch allows, processing continues on a later turn of the event loop, so Client requests are not starved. When no entry has an expiration, there is no timer and no background work.
-
-`expirationResolution` sets the minimum granularity of the timer, in milliseconds. Expirations closer together than this value are processed by the same firing, which avoids one timer per entry. Physical removal and `expire` events can therefore be delayed by up to that amount; reads are unaffected, since they enforce expiration immediately.
-
-The timer is a `setTimeout`, so it is subject to event loop delay. A busy Server thread, a long cascade, or a slow protected override postpones the firing, and bounded batches spread a large backlog over several turns. `expiresAt` is therefore the earliest instant at which an entry can be removed, not the instant at which it is removed. The delay between the two is unbounded in principle and adds to `expirationResolution`.
-
-Before processing a due entry, the Server rechecks its current metadata, since the entry may have been renewed. It then invokes the protected deletion flow with reason `expire`, which removes that entry and its index references. It does not traverse descendants: because of the expiration bound, they are due at the same time or earlier and are processed as entries of their own. The structure that orders entries by expiration is an implementation detail.
-
-Cleanup is idempotent and best-effort. A renewal racing after the recheck may still be deleted. Reads independently reject expired entries even if cleanup is delayed.
+| Aspect | Without a Storage | With a Storage |
+| --- | --- | --- |
+| Where the cache is | In the Server's memory | In the Storage. The Server's memory is a local copy of the entries it has read or written |
+| `get()` | From memory | From the local copy, then from the Storage on a local miss |
+| Listing | From memory | Always from the Storage, because other processes write to it and the local copy is incomplete |
+| Writes and deletions | In memory | In the Storage first, then in the local copy. Cascades still run in the Server, entry by entry, exactly as without a Storage |
+| `maxEntries` | Limits the cache; `set()` can fail with `MEMORIA_FULL` | Limits the local copy of this process only. A write always reaches the Storage and is simply not kept locally when there is no room. `MEMORIA_FULL` never happens |
+| Expired entries | Removed by the Server's timer, with an `expire` event | Removed by the Storage, with no timer and no `expire` event. Reads still refuse expired entries immediately |
+| Events from other processes | There are none | Arrive through the listener, as described above |
+| Clocks | One clock | Each Server uses its own. A difference between hosts shifts freshness and expiration by the same amount |
 
 ## Errors
 
-Application errors have stable codes, defined centrally using the package's error convention. Underlying failures retain their `cause`.
+Every error has a code that does not change between versions. The underlying failure, when there is one, is kept as `cause`.
 
 | Code                            | Meaning                                                                      |
 | ------------------------------- | ---------------------------------------------------------------------------- |
@@ -577,17 +753,19 @@ Application errors have stable codes, defined centrally using the package's erro
 | `MEMORIA_MISSING_DEPENDENCY`    | A Storage driver is not installed                                            |
 | `MEMORIA_CLOSE_FAILED`          | Resource shutdown failed                                                     |
 
-Multiple shutdown failures are retained in the error cause. Expiration failures must be observable through the Server's error reporting. Missing entries, expired reads, and deletions with no matching entries are normal results, not errors.
+Some things are deliberately not errors: reading an entry that is missing or expired, and deleting something that does not exist.
+
+When several things fail during shutdown, all of them are kept in the error's cause. Failures while removing expired entries happen in the background, with no caller to receive them, so the Server must report them through its own error reporting.
 
 ## Future improvements
 
-- **Native storage.** The Server could keep entries and indexes in a local Rust/WebAssembly module for more compact storage.
-- **Serialized values.** Storing values already serialized would give exact sizes, allow a byte-based limit, and move deserialization from the Server's thread to the Clients.
-- **Indexed enumeration.** Data structures that support seeking would remove the cost of skipping the offset in each iterator batch.
+- **Native storage.** The Server could keep entries and indexes in a local Rust/WebAssembly module, which would take less memory.
+- **Serialized values.** Storing values already serialized would give their exact size, allow a limit in bytes, and move deserialization from the Server's thread to the Clients.
+- **Indexed listing.** Data structures that can jump to a position would remove the cost of skipping the offset in every iterator batch.
 
 ## Valkey storage
 
-`ValkeyStorage` is an optional Storage for a Memoria `Server`, as defined in [Storage](#storage). It shares one cache among Servers running in different processes and hosts. Only the Server talks to Valkey; Clients keep talking to their Server and are unaware of it.
+`ValkeyStorage` is the Storage that keeps a cache in Valkey. It follows the contract described in [Storage](#storage).
 
 ```ts
 const server = new Server({
@@ -595,11 +773,32 @@ const server = new Server({
 });
 ```
 
+| Option              | Meaning                                                                                     |
+| ------------------- | ------------------------------------------------------------------------------------------- |
+| `prefix`            | Cache prefix for every key and the event channel; required, and must not contain `{` or `}` |
+| Connection settings | Passed to the Valkey client                                                                 |
+| `tracking`          | `auto` by default; `native` or `pubsub` to force one implementation                         |
+| `serializer`        | Replacement for the default value serializer                                                |
+
+The design has not been validated against a real deployment yet.
+
+### The main idea
+
+Everything written to Valkey carries its own expiration, and Valkey deletes it when the time comes. No process watches for expirations: there is no index of expirations, no leader, and no timer on shared data.
+
+This is possible because of the [expiration bound](#the-expiration-bound). An entry never expires after its parents, so when a parent's key expires, its descendants are already gone or go at the same moment. Nothing has to cascade.
+
+It has these consequences:
+
+- **No event on expiration.** No `expire` event is delivered, and no Server code runs when an entry expires. In particular, no entry can be deleted by tag when another one expires.
+- **Indexes clean themselves up.** Every reference to an entry in an index expires together with the entry, so nobody needs to know which tags an expired entry had.
+- **Reads do not depend on Valkey's timing.** Every Server checks the entry's own `expiresAt`, whenever Valkey physically removes the key.
+
 ### Requirements
 
-The design assumes a server that the application cannot configure or extend. It relies on hash field expiration, which lets every piece of cache state expire by itself, so no process has to watch for expirations.
+The design assumes a Valkey server that the application can neither configure nor extend.
 
-- **Valkey 9.0 or later, or Redis 8.0 or later.** These are the first versions providing `HSETEX`, which writes hash fields and their expiration in one command.
+- **Valkey 9.0 or later, or Redis 8.0 or later.** These are the first versions with `HSETEX`, the command that writes hash fields together with their expiration.
 - **Standalone or cluster mode.**
 
 | Feature                      | Used           | Reason                                                                             |
@@ -613,47 +812,29 @@ The design assumes a server that the application cannot configure or extend. It 
 | Keyspace notifications       | No             | Require server configuration and are not always available                          |
 | Runtime configuration        | No             | `CONFIG` may be restricted                                                         |
 
-The design has not been validated against a real deployment yet.
+The Valkey client is `iovalkey`, declared as an optional peer dependency. Applications that only use the in-memory cache never install or load it.
 
-### Driver
-
-The Valkey client is `iovalkey`, declared as an optional peer dependency. `ValkeyStorage` lives in its own entry point and loads the client with `await import()` during `initialize()`. Applications that use only the in-memory cache never install or load it. A missing client fails initialization with `MEMORIA_MISSING_DEPENDENCY`.
-
-Publish/subscribe requires a dedicated connection, so each `ValkeyStorage` owns one connection for commands and one for subscriptions. Connections belong to the instance that created them and are released when it closes.
-
-### Role of memory
-
-Valkey is the source of truth. The Server's memory is a local copy of entries it has read or written, bounded by `maxEntries`, which is local to the process.
-
-- `get()` is served from the local copy and falls back to Valkey.
-- Enumeration always queries Valkey.
-- Writes and deletions are applied to Valkey and then to the local copy.
-- When the local copy is full, writes still reach Valkey; the entry is simply not retained locally.
+Publish/subscribe needs a connection of its own, so each `ValkeyStorage` has two: one for commands and one for subscriptions. They belong to the instance that created them and are closed with it.
 
 ### Keys
 
-Every key and the event channel live under the cache prefix, without exception. Two caches with different prefixes on the same Valkey are fully independent.
+A cache uses four kinds of keys, all hashes:
 
-Every key name, and the event channel name, has the form:
+| Key, after `<prefix>:v<V>:` | Content                           | Expiration                                |
+| --------------------------- | --------------------------------- | ----------------------------------------- |
+| `entry:{<id>}`              | Metadata and value of the entry   | The whole key, at the entry's `expiresAt` |
+| `entry:{<id>}:children`     | One field per direct child        | Each field, at that child's `expiresAt`   |
+| `tag:<tag>`                 | One field per entry with that tag | Each field, at that entry's `expiresAt`   |
+| `entries`                   | One field per entry               | Each field, at that entry's `expiresAt`   |
 
-```
-<prefix>:v<V>:<rest>
-```
+The first holds the entry. The other three are indexes: they answer "which entries are children of this one", "which entries have this tag", and "which entries exist". In an index, the field name is an entry identifier and the field value is that entry's `updatedAt`, which is what listings are ordered by.
 
-- `<prefix>` is the cache prefix. It must not contain `{` or `}`, which would interfere with the hash tags described below.
-- `v<V>` is the storage schema version. It is implicit in every key, so an incompatible change of layout uses a new version and never reads or corrupts keys written by an older one. Two versions under the same prefix behave as independent caches.
-- `<rest>` is one of the names in the table below.
+Every key name, and the name of the event channel, has the form `<prefix>:v<V>:<rest>`. For example, entry `a` of cache `responses` with schema version 1 is at `responses:v1:entry:{a}`.
 
-| Key, after `<prefix>:v<V>:` | Type | Content                           | Expiration                                |
-| --------------------------- | ---- | --------------------------------- | ----------------------------------------- |
-| `entry:{<id>}`              | Hash | Metadata and value of the entry   | The whole key, at the entry's `expiresAt` |
-| `entry:{<id>}:children`     | Hash | One field per direct child        | Each field, at that child's `expiresAt`   |
-| `tag:<tag>`                 | Hash | One field per entry with that tag | Each field, at that entry's `expiresAt`   |
-| `entries`                   | Hash | One field per entry               | Each field, at that entry's `expiresAt`   |
+- `<prefix>` is the cache prefix. Two caches with different prefixes on the same Valkey are completely independent. It must not contain `{` or `}`, which have a meaning in cluster mode.
+- `v<V>` is the version of this layout. A future incompatible layout uses a new version, and so never reads or damages keys written by an older one. Two versions under the same prefix behave as two separate caches.
 
-For example, entry `a` in cache `responses` with schema version 1 is stored at `responses:v1:entry:{a}`.
-
-The entry hash has flat fields. The two list-valued fields are JSON-encoded, since identifiers and tags can contain any separator:
+The entry hash has these fields:
 
 | Field                    | Content                                          |
 | ------------------------ | ------------------------------------------------ |
@@ -664,86 +845,46 @@ The entry hash has flat fields. The two list-valued fields are JSON-encoded, sin
 | `staleAt`, `expiresAt`   | Unix milliseconds; absent for persistent entries |
 | `value`                  | Serialized value                                 |
 
-In the three index hashes, the field name is an entry identifier and the field value is that entry's `updatedAt`, which the Server uses to order enumeration.
-
-Notes:
-
-- Metadata and value share one key, so they are written together, expire together, and are evicted together. They can never disagree.
-- Tags and parents are read from the entry hash. No per-entry reverse index is needed.
-- Children are kept in their own key so that listing them never transfers the parent's value, and so that the index can exist before its parent: children can declare a parent that has not been written yet, or that never will be.
-- Index fields are written with `HSETEX`, which sets the field and its expiration in one command. Rewriting a field replaces its expiration.
-- Persistent entries have no expiration on their key or on their index fields. They are removed only by explicit deletion.
-- Hashes are used for indexes, rather than sets or sorted sets, because only hash fields can expire individually.
-- Identifiers and tags are arbitrary strings. They are encoded unambiguously when used in key names, so caller data cannot be confused with separators or break a hash tag.
-
 Values are serialized with the V8 serialization format, which supports the same types as structured cloning. The serializer can be replaced through an option.
 
-### Cluster
+The reasons behind this layout:
 
-In cluster mode, Valkey places a key according to the text between the first `{` and `}` of its name, the hash tag.
+- **Metadata and value share one key**, so they are written, expired, and evicted together and can never disagree.
+- **Children have their own key.** Listing them never transfers the parent's value, and the index can exist before its parent, or without it: children can name a parent that is never written.
+- **Tags and parents are read from the entry itself**, so no per-entry reverse index is needed.
+- **Indexes are hashes**, not sets or sorted sets, because only hash fields can expire one by one. They are written with `HSETEX`, and writing a field again replaces its expiration.
+- **Persistent entries have no expiration** on their key or on their index fields. Only an explicit deletion removes them.
+- **Identifiers and tags can be any string.** They are encoded when used in key names, so that caller data is never mistaken for a separator.
 
-- **The hash tag is the entry identifier.** The two keys of an entry, `entry:{<id>}` and `entry:{<id>}:children`, are stored together, while different entries spread across the cluster and balance storage.
-- **Indexes are placed independently.** Each `tag:<tag>` and the `entries` hash is a single key in its own slot. A heavily used tag is one large key on one node, and every write of the cache touches `entries`. If that becomes a bottleneck, `entries` can later be split into several keys without changing the rest of the design.
-- **Every command addresses a single key.** No operation requires keys of different entries to share a slot.
-- **A write touches several nodes**: the entry, the hash of each of its tags, the children hash of each of its parents, and `entries`. These steps are not atomic.
-- **Events use classic publish/subscribe**, which forwards each message to every node. Sharded publish/subscribe is a possible later optimization.
+### Cluster mode
 
-### Expiration
+In cluster mode, Valkey decides where a key lives from the text between the first `{` and `}` of its name, called the hash tag. The hash tag used here is the entry identifier.
 
-Valkey expires everything by itself. No Server watches for expirations: there is no expiration index, no leader, and no timer on shared data.
+- The two keys of an entry, `entry:{<id>}` and `entry:{<id>}:children`, are stored on the same node. Different entries spread over the cluster.
+- Each index is a single key, placed independently. A heavily used tag is one large key on one node, and every write of the cache touches `entries`. If that becomes a bottleneck, `entries` can later be split into several keys without changing the rest of the design.
+- Every command addresses a single key, so no operation needs keys of different entries to be on the same node.
+- A write touches several nodes: the entry, the hash of each of its tags, the children hash of each of its parents, and `entries`. These steps are not atomic.
+- Events use classic publish/subscribe, which forwards each message to every node. Sharded publish/subscribe is a possible later optimization.
 
-This works because of the [expiration bound](#expiration-bound): an entry never expires after its existing parents, so when a parent's key expires its descendants are gone already or go at the same instant. Nothing has to cascade.
+### What each operation does in Valkey
 
-Consequences:
+The Server decides what to do, and `ValkeyStorage` runs the commands for one entry at a time.
 
-- **Expiration emits no event.** No `expire` event is delivered and the protected deletion flow is never invoked with reason `expire`. With native tracking the Server does receive a signal when a key expires, but the signal does not say why the key changed: it reaches the Server as `invalidate` and only drops the local copy. Behavior is therefore the same with and without tracking.
-- **Reads enforce expiration** from the entry's own `expiresAt` in every Server, independently of when Valkey physically removes the key.
-- **Index fields expire with their entry**, so indexes clean themselves up without anyone knowing which tags an expired entry had.
-- **No deletion by tag on expiration.** Tags do not propagate expiration, and no policy can run when an entry expires.
+**Reading.** On a local miss the Server calls `get()`, which loads the entry hash. When the value is not needed, every field except `value` is requested.
 
-#### Applying the bound
+**Writing.** The Server performs these steps, each with one Storage call:
 
-When an entry is written, the Server reads `expiresAt` from each of its parents and uses the earliest among those and the requested one. That value becomes the expiration of the entry key and of the entry's fields in every index.
-
-When a parent is written for the first time and children already declare it, the Server lowers the expiration of those children through `[kLimitValidity]()`. It lists them with the Storage's `children()`, which reads `entry:{<id>}:children`, reads the `expiresAt` of each one, and calls `updateValidity()` only for those that expire later than the parent. It then continues with the children of each updated child. A child that is left unchanged is not traversed further, since its descendants already expire no later than it does.
-
-`updateValidity()` in `ValkeyStorage` reads `parentIds` and `tags` from the entry hash, then sets the new expiration on the entry key and on the entry's field in `entries`, in each tag hash, and in each parent's children hash, and rewrites the `expiresAt` field. With `null`, it removes those expirations instead. The Server then calls `publish()` with `updateValidity`. Reading and updating are separate commands, so a change made by another Server in between can be overwritten. This is part of the best-effort contract.
-
-This walk is the only downward traversal performed by a write. Replacing an existing parent deletes its descendants instead.
-
-### Reads, writes, and enumeration
-
-The operations below follow the Storage contract: the Server decides what to do, and `ValkeyStorage` executes the commands for one entry at a time.
-
-**Reads.** On a local miss the Server calls `get()`, which loads the entry hash; the Server then applies the common freshness rules. Without `withValue`, `ValkeyStorage` requests every field except `value`.
-
-**Writes.** The Server performs these steps, each through one Storage call:
-
-1. `get()` without the value, to read the previous metadata and preserve `createdAt`.
-2. For a replacement, the protected deletion flow with reason `replace`, which calls `delete()` for the previous entry and each of its descendants.
-3. `get()` without the value for each parent, to compute the bounded expiration.
+1. `get()` without the value, to learn whether the entry exists and keep its `createdAt`.
+2. For a rewrite, `delete()` for the previous entry and for each of its descendants.
+3. `get()` without the value for each parent, to compute the limited expiration.
 4. `set()` with the complete entry.
-5. `publish()` with `update`, or `create` when no previous entry was found.
+5. `publish()` with `update`, or with `create` when the first step found nothing.
 
-Inside `set()`, `ValkeyStorage` writes the entry hash with its expiration, then the entry's field in `entries`, in each tag hash, and in each parent's children hash. These commands are pipelined but not atomic.
+Inside `set()`, `ValkeyStorage` writes the entry hash with its expiration, and then the entry's field in `entries`, in each tag hash, and in each parent's children hash. The commands are sent together in a pipeline, but they are not atomic.
 
-The distinction between `create` and `update` is best effort: two Servers writing the same new entry at the same time can both publish `create`.
+The choice between `create` and `update` is best-effort: two Servers writing the same new entry at the same time can both publish `create`.
 
-**Enumeration.** A hash has no order and cannot be read by position, so `ValkeyStorage` reads the whole index and orders it by `updatedAt` itself, then applies the offset and limit of the requested batch.
-
-- `list()` reads `entries`.
-- `children()` reads the parent's children hash.
-- `listByTags()` reads each tag hash involved and computes unions and intersections in the process.
-
-Every batch of an iterator repeats this work, which is acceptable for a debugging-oriented operation.
-
-`ValkeyStorage` checks that an entry still exists before including it. A field found in an index without its entry is an orphan, left by eviction or by an interrupted deletion, and is removed when encountered. The `expired` option has no effect, because Valkey has already removed expired entries.
-
-### Deletion
-
-The cascade runs in the Server, one level at a time, through the protected deletion flow. It is invoked for every descendant, so deletion policy is identical with and without a Storage. Traversal reads `entry:{<id>}:children` even when the parent entry is absent and shares one visited-identifier set.
-
-For each entry, after its descendants, the Server calls `delete()` and then `publish()` with `delete`, unless the entry is the target of a replacement.
+**Deleting.** The Server walks the descendants one level at a time, reading `entry:{<id>}:children` even when the parent entry does not exist. For each entry, after its descendants, it calls `delete()` and then `publish()` with `delete`, except for the entry being rewritten.
 
 Inside `delete()`, `ValkeyStorage`:
 
@@ -751,11 +892,25 @@ Inside `delete()`, `ValkeyStorage`:
 2. Removes the entry's field from each tag hash, from each parent's children hash, and from `entries`.
 3. Deletes the entry's two keys.
 
-The entry keys are deleted last, so an interrupted deletion leaves the information needed to finish it. Index fields left behind by a crash expire with their original expiration or are removed as orphans.
+The entry keys go last, so an interrupted deletion leaves behind the information needed to finish it.
 
-### Events and local copies
+**Changing an expiration.** Inside `updateValidity()`, `ValkeyStorage` reads `parentIds` and `tags` from the entry hash. It then sets the new expiration on the entry key and on the entry's field in `entries`, in each tag hash, and in each parent's children hash, and rewrites the `expiresAt` field. With `null`, it removes those expirations instead. The Server then calls `publish()` with `updateValidity`. Reading and updating are separate commands, so a change made by another Server in between can be overwritten.
 
-Keeping local copies coherent is a separate layer with one job: telling the Server that an entry it holds locally is no longer valid. It reaches the Server through the Storage listener of the common contract, and has two implementations.
+**Applying the expiration bound.** When an entry is written, the limit comes from step 3 above. The other case is a parent written for the first time while children already name it. The Server then lists the children, reads the `expiresAt` of each one, and calls `updateValidity()` only for those that expire later than the parent. It continues with the children of each child it changed. A child left unchanged is not explored further, since its descendants already expire early enough. This is the only time a write walks down the hierarchy.
+
+**Listing.** A hash has no order and cannot be read by position. `ValkeyStorage` therefore reads the whole index, orders it by `updatedAt` itself, and then cuts out the requested batch.
+
+- `list()` reads `entries`.
+- `children()` reads the parent's children hash.
+- `listByTags()` reads each tag hash involved and combines them in the process.
+
+Every batch of an iterator repeats this work, which is acceptable for an operation meant for debugging and management.
+
+Before returning an entry, `ValkeyStorage` checks that it still exists. A field found in an index without its entry is an orphan, left behind by an eviction or by an interrupted deletion, and is removed on the spot. The `expired` option has no effect, because Valkey has already removed expired entries.
+
+### Keeping local copies up to date
+
+Each Server keeps a local copy of the entries it has used. When another Server changes one of them, that copy must be dropped. Two mechanisms tell the Server when to do it:
 
 |                                 | Publish/subscribe      | Native client-side tracking |
 | ------------------------------- | ---------------------- | --------------------------- |
@@ -765,52 +920,44 @@ Keeping local copies coherent is a separate layer with one job: telling the Serv
 | Writes by other programs        | No                     | Yes                         |
 | Availability                    | Everywhere             | Not everywhere              |
 
-**Publish/subscribe is always active.** It also carries the typed events needed by `subscribe()`, which tracking cannot provide: tracking only says that a key changed, not whether it was a `create`, an `update`, an `updateValidity`, or a `delete`.
+**Publish/subscribe is always on.** It is also what carries the events that Clients receive, because it knows what kind of change happened. Tracking only knows that a key changed.
 
-- Events travel on a single channel under the cache prefix.
-- Every Server publishes the events of its own mutations: `create`, `update`, `updateValidity`, and `delete`.
-- A message carries the event type, the entry identifier, the `source` of the mutation, and the identity of the publishing Server.
-- A message from another Server is passed to the listener with its own type. The receiving Server drops its local copy of that entry, since the message does not carry the value, and delivers the event to its subscribed Clients. It ignores its own messages, never starts a cascade in response, and never republishes.
+- Every Server publishes the events of its own changes on a single channel under the cache prefix. A message carries the event type, the entry identifier, the `source` of the change, and the identity of the publishing Server.
+- A Server that receives a message from another Server drops its local copy of that entry, since the message does not contain the value, and passes the event to its Clients. It ignores its own messages.
 
-**Native tracking is added when available.** During `initialize()` the Server tries to enable it; if Valkey refuses, the Server uses publish/subscribe alone. The `tracking` option forces either behavior.
+**Native tracking is added when Valkey supports it.** During `initialize()` the Server tries to turn it on. If Valkey refuses, publish/subscribe is used alone. The `tracking` option forces one or the other.
 
-- Tracking uses broadcasting mode on the entry key prefix: Valkey signals every changed entry key of the cache, without remembering which keys each Server has read.
-- A tracking signal is passed to the listener as `invalidate`. It drops the local copy of that entry and produces no event for Clients.
-- **Requirement:** when tracking is supported, it must be supported and enabled on every node of the cluster. The Server does not handle a cluster where only some nodes support it.
+- Tracking is used in broadcasting mode on the entry key prefix: Valkey signals every changed entry key of the cache, without remembering which keys each Server has read.
+- A tracking signal reaches the Server as `invalidate`: the local copy is dropped and Clients are told nothing. This is also what happens when a key expires, so expiration looks the same to Clients with and without tracking.
+- When tracking is supported, it must be supported and turned on for every node of the cluster. A cluster where only some nodes support it is not handled.
 
-The publish/subscribe implementation comes first; native tracking is a second implementation of the same layer.
+Publish/subscribe is implemented first, and native tracking second.
 
-During initialization, the Server subscribes before its local copy becomes usable, so no entry is cached locally while its changes could go unnoticed. Delivery is at most once: when the subscription connection is interrupted, the Storage emits `invalidate` with a `null` identifier and the Server clears its entire local copy before using it again.
+Two limits are worth knowing:
 
-Without native tracking, two situations are not detected, because nothing publishes a message for them:
+- **Delivery is at most once.** When the subscription connection is interrupted, some events may have been missed. The Storage then emits `invalidate` with a `null` identifier, and the Server empties its whole local copy before using it again.
+- **Without native tracking, two changes go unnoticed**, because nobody publishes a message for them: Valkey evicting a key under memory pressure, and a program other than Memoria writing to the cache keys. A local copy then stays in use until its own expiration.
 
-- Valkey evicts a key under memory pressure. A local copy stays valid until its own expiration.
-- A program other than Memoria writes to the cache keys.
+Expiration itself needs no signal: the Server knows the `expiresAt` of every entry it holds locally.
 
-Expiration needs no signal in either case: the Server knows the `expiresAt` of every entry it holds locally.
+### When something fails
 
-### Options
+A failed Valkey command makes the operation fail with `MEMORIA_STORAGE_ERROR`, with the underlying error as its cause.
 
-| Option              | Meaning                                                                                     |
-| ------------------- | ------------------------------------------------------------------------------------------- |
-| `prefix`            | Cache prefix for every key and the event channel; required, and must not contain `{` or `}` |
-| Connection settings | Passed to the Valkey client                                                                 |
-| `tracking`          | `auto` by default; `native` or `pubsub` to force one implementation                         |
-| `serializer`        | Replacement for the default value serializer                                                |
+Operations made of several commands are not transactional, so an interruption can leave pieces behind. They take care of themselves: they either expire, or are removed as orphans when a listing finds them. The one exception is a persistent entry, whose leftovers have no expiration and are removed only as orphans.
 
-### Failures
+## Application to undici-cache-redis version 2
 
-A failed Valkey command rejects the affected operation with `MEMORIA_STORAGE_ERROR`, retaining the underlying error as its cause. Missing entries and expired reads remain normal results.
+[undici-cache-redis](https://github.com/platformatic/undici-cache-redis) is a response cache for Undici backed by Valkey, with a cache manager, response variants, invalidation by tag, and local tracking. Version 2 will be built on Memoria:
 
-Multi-step operations are not transactional. Whatever an interrupted operation leaves behind either expires by itself or is removed as an orphan when enumeration encounters it. The exception is a persistent entry, whose leftovers have no expiration and are removed only as orphans.
+- a `Server` subclass that holds the rules about responses, configured with `ValkeyStorage`;
+- a `Client` subclass that exposes the Undici store and the management interface.
 
-Clocks are local to each Server. Differences between hosts shift freshness and expiration accordingly.
+This section describes how the behavior of the library maps to Memoria. The public interface of version 2 and its migration tooling are defined with its implementation, not here.
 
-### Application to undici-cache-redis version 2
+### How responses are stored
 
-[undici-cache-redis](https://github.com/platformatic/undici-cache-redis) currently provides an Undici response-cache store and a cache manager, including response variants, tag invalidation, and local tracking. Version 2 will be built on Memoria: a `Server` subclass holding the response policy, configured with `ValkeyStorage`, and a `Client` subclass exposing the Undici store and management interfaces.
-
-Version 2 stores responses in a hierarchy of four levels: hostname, path, method, and variant. The first three are grouping entries with empty values; only variants hold responses.
+Responses are stored in a hierarchy of four levels: hostname, path, method, and variant. Only variants hold responses. The first three are group entries with an empty value.
 
 ```text
 example.com
@@ -820,38 +967,42 @@ example.com
         └── variant B
 ```
 
-Grouping entries are written and expire, so that none is left behind once its last variant is gone. Each one expires at the latest expiration among its children:
+The hierarchy gives deletion for free: deleting a method entry removes every variant of that request, and deleting a path or a hostname removes everything below it.
 
-- Before writing a variant, the adapter creates the grouping entries that are missing and, when the variant expires later than they do, extends them with `[kExtendValidity]()`, from hostname down to method. The order matters, because an entry cannot be extended beyond its parents.
-- A persistent variant makes its three grouping entries persistent.
-- The expiration of a grouping entry only grows. Deleting its longest-lived variant does not shorten it; the entry simply expires later than strictly needed.
+Group entries are real entries with an expiration, so that none is left behind when its last variant is gone. A group entry expires when the longest-lived of its children does:
 
-Response-specific behavior stays in the specialization:
+- Before writing a variant, the adapter creates the group entries that are missing. When the variant expires later than they do, it extends them with `[kExtendValidity]()`, from hostname down to method. The order matters, because an entry cannot be extended beyond its parents.
+- A persistent variant makes its three group entries persistent.
+- The expiration of a group entry only grows. Deleting its longest-lived variant does not shorten it: the group entry just expires later than strictly needed.
 
-- It derives stable entry identifiers for the four levels from the request identity and the response variant, including the request header values selected by `Vary`.
-- It stores response status, headers, body, and matching information in the entry value. Protocol freshness decisions are translated into the common freshness timestamps without moving response policy into Memoria.
-- It maps response cache tags to entry tags. Tags remain selectors in the generic cache. Invalidation by tag, on update, on deletion, or on explicit request, is implemented in the Server subclass by listing the entries of a tag and deleting them.
-- It uses the hierarchy for deletion through normal dependency traversal: deleting a method entry removes every variant of that request, and deleting a path or a hostname removes everything below it.
-- Operations that would need several round trips from a Client, such as finding the variant matching a request, are custom message types handled in the Server.
-- It adapts the streaming write interface to publish an entry only after the response has been accepted and its body completed within configured limits. Aborted or oversized writes must not expose a partial response as a valid entry.
-- It implements management operations using entry, tag, and child enumeration, and uses common subscriptions for change events.
+### What the adapter is responsible for
 
-Version 1 invalidated the dependents of a response in three situations: when the response was updated, when it was deleted, and when it expired. Version 2 preserves the first two and drops the third.
+Memoria does not know what an HTTP response is. Everything specific to responses lives in the two subclasses:
 
-- **Update and deletion.** The response has changed or has been removed, so what was derived from it is no longer valid. This behavior is preserved, through the protected deletion flow of the Server subclass.
-- **Expiration.** Invalidating dependents here was wrong. An expired response has not changed; it has only reached the end of its own lifetime, which says nothing about the validity of what depends on it.
+- **Identifiers.** They are derived, for all four levels, from the request and the response variant, including the request header values selected by `Vary`.
+- **Values.** The entry value holds the response status, headers, body, and matching information. HTTP freshness is translated into `staleAt` and `expiresAt`.
+- **Tags.** Response cache tags become entry tags. Invalidation by tag is implemented in the Server subclass by listing the entries of a tag and deleting them. It happens on update, on deletion, and on explicit request.
+- **Variant lookup.** Finding the variant that matches a request would take several round trips from a Client, so it is a custom message handled in the Server.
+- **Streaming writes.** An entry is published only after the response has been accepted and its body has been received completely and within the configured limits. An aborted or oversized write never shows up as a valid entry.
+- **Management.** The management operations are built on listing entries, tags, and children, and on the standard events.
 
-In practice, the expiration rule was covering for an application error: a derived entry had been given a longer expiration than the components that had generated it, and the rule removed it when one of them expired. Version 2 addresses the cause instead. Such an entry is declared as a child of its components, and the expiration bound guarantees that it never outlives them.
+Deciding whether a response can be cached, matching responses to requests, revalidation, and stream behavior remain Undici's rules, and the adapter must preserve them.
 
-The version 2 adapter must preserve Undici's response matching, revalidation, and stream behavior at its boundary. The generic cache does not decide whether a response is cacheable or how a conditional request is performed.
+### What changes from version 1
 
-The indexed layout is a new storage schema. Version 2 must use a separate prefix from an incompatible existing deployment unless an explicit migration is provided. Exact public adapter signatures and migration tooling belong to the undici-cache-redis version 2 implementation; this document specifies how its behavior maps to Memoria rather than claiming those interfaces already exist.
+**Invalidation on expiration is dropped.** Version 1 invalidated the responses that depended on a response in three situations: when that response was updated, when it was deleted, and when it expired. Version 2 keeps the first two.
 
-#### Optional: restoring invalidation on expiration
+Invalidating on expiration was wrong. A response that expires has not changed. It has reached the end of its own lifetime, and that says nothing about whether the responses depending on it are still valid.
 
-The rule dropped above can be restored for applications that rely on it, without any dedicated mechanism, by expressing the relation between responses through parents instead of tags.
+In practice the old rule was covering for a mistake in the application: a derived response had been given a longer lifetime than the responses it was built from, and the rule removed it when one of them expired. Version 2 addresses the cause. The derived entry is declared as a child of what it is built from, and the expiration bound guarantees that it never outlives it.
 
-A response that depends on another declares, as an additional parent, one variant of the response it depends on. In the following example the profile response depends on the user response:
+**The layout in Valkey is new.** Version 2 must use a different prefix from an existing version 1 deployment, unless an explicit migration is provided.
+
+### Optional: restoring invalidation on expiration
+
+An application that relies on the dropped rule can get it back without any dedicated mechanism, by expressing the dependency with a parent instead of a tag.
+
+A response that depends on another one declares, as an additional parent, one variant of that other response. Here the profile response depends on the user response:
 
 ```text
 example.com
@@ -864,17 +1015,19 @@ example.com
                                additional parent: variant A of GET /user
 ```
 
-All three situations of version 1 then follow from the common rules:
+The three situations of version 1 then follow from the ordinary rules:
 
-- **Expiration.** The expiration bound limits the dependent to the expiration of that variant, so it never outlives it.
-- **Update.** Writing that variant again is a replacement, which deletes its descendants. The other variants of the same response are not affected.
-- **Deletion.** The normal dependency traversal removes the dependent.
+| When variant A... | Variant X... | Because |
+| --- | --- | --- |
+| Expires | Has expired too | The expiration bound limits it to the expiration of variant A |
+| Is written again | Is deleted | A rewrite deletes the descendants |
+| Is deleted | Is deleted | A deletion deletes the descendants |
 
-Constraints:
+There are limits to this approach:
 
-- A cache tag identifies a resource, not a variant, so the cache cannot choose the parent variant by itself. The application chooses it; how it does so belongs to the implementation notes of version 2.
-- A response never declares itself as a parent: its own tags are excluded from the mapping.
-- Only the chosen variant governs the dependent. Updating or expiring another variant of the same response has no effect on it.
-- If the chosen variant does not exist when the dependent is written, the dependent is not bounded until that variant is written.
+- **The application chooses the variant.** A cache tag names a resource, not a variant, so the cache cannot pick the parent by itself. How the application chooses belongs to the implementation notes of version 2.
+- **Only the chosen variant counts.** Updating or expiring another variant of the same response has no effect on the dependent one.
+- **The parent must exist for the bound to apply.** If the chosen variant does not exist when the dependent response is written, the dependent response is not limited until that variant is written.
+- **A response never declares itself as a parent.** Its own tags are excluded from the mapping.
 
-Tags remain on the entries as selectors for management operations.
+Tags stay on the entries and keep working as selectors for management operations.
