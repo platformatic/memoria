@@ -1,0 +1,50 @@
+x-cluster-node: &cluster-node
+  image: valkey/valkey:9-alpine
+  tmpfs: [/data]
+
+services:
+  valkey:
+    image: valkey/valkey:9-alpine
+    ports:
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 2s
+      timeout: 1s
+      retries: 10
+
+  valkey-cluster:
+    <<: *cluster-node
+    command: valkey-server --port 7001 --cluster-enabled yes --cluster-announce-hostname 127.0.0.1 --cluster-preferred-endpoint-type hostname
+    ports: ["127.0.0.1:7001:7001"]
+    healthcheck:
+      test: ["CMD", "valkey-cli", "-p", "7001", "ping"]
+      interval: 2s
+
+  valkey-cluster-2:
+    <<: *cluster-node
+    command: valkey-server --port 7002 --cluster-enabled yes --cluster-announce-hostname 127.0.0.1 --cluster-preferred-endpoint-type hostname
+    ports: ["127.0.0.1:7002:7002"]
+    healthcheck:
+      test: ["CMD", "valkey-cli", "-p", "7002", "ping"]
+      interval: 2s
+
+  valkey-cluster-3:
+    <<: *cluster-node
+    command: valkey-server --port 7003 --cluster-enabled yes --cluster-announce-hostname 127.0.0.1 --cluster-preferred-endpoint-type hostname
+    ports: ["127.0.0.1:7003:7003"]
+    depends_on:
+      valkey-cluster: { condition: service_healthy }
+      valkey-cluster-2: { condition: service_healthy }
+    healthcheck:
+      # Bootstrap empty nodes; subsequent checks only inspect cluster state.
+      test:
+        - CMD-SHELL
+        - >-
+          if valkey-cli -p 7003 cluster info | grep -q 'cluster_known_nodes:1'; then
+            valkey-cli --cluster create valkey-cluster:7001 valkey-cluster-2:7002 valkey-cluster-3:7003 --cluster-yes || exit 1;
+          fi;
+          valkey-cli -p 7003 cluster info | grep -q 'cluster_state:ok'
+      interval: 2s
+      timeout: 20s
+      retries: 10

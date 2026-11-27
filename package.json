@@ -1,0 +1,50 @@
+{
+  "name": "@platformatic/memoria",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "A dependency-aware cache for Node.js and worker threads",
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./valkey": {
+      "types": "./dist/valkey/index.d.ts",
+      "default": "./dist/valkey/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.base.json",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint src test",
+    "format": "prettier -w src test",
+    "test": "node --test --test-reporter=cleaner-spec-reporter 'test/**/*.test.ts'",
+    "test:coverage": "c8 -c test/config/c8-local.json node --test --test-reporter=cleaner-spec-reporter 'test/**/*.test.ts'"
+  },
+  "devDependencies": {
+    "@platformatic/tsconfig": "^0.2.0",
+    "@types/node": "^22.20.0",
+    "c8": "^12.0.0",
+    "cleaner-spec-reporter": "^2.0.1",
+    "eslint": "^9.39.0",
+    "iovalkey": "^0.4.0",
+    "neostandard": "^0.13.0",
+    "prettier": "^3.9.0",
+    "prettier-plugin-space-before-function-paren": "^0.1.0",
+    "typescript": "^6.0.0"
+  },
+  "peerDependencies": {
+    "iovalkey": "^0.4.0"
+  },
+  "peerDependenciesMeta": {
+    "iovalkey": {
+      "optional": true
+    }
+  },
+  "dependencies": {
+    "mnemonist": "^0.40.8"
+  }
+}

@@ -228,6 +228,8 @@ A value can be anything as long as the Cache is local. A value that travels betw
 
 A few details about parents and tags:
 
+- Entry and parent identifiers must be non-empty. Identifiers, tags (including tag filters), and storage prefixes must be well-formed Unicode strings without `{`, `}`, or `::`. A single colon is allowed, as in `user:1`. An empty tag is valid; an empty prefix is not. Invalid names fail with `MEMORIA_INVALID_OPTIONS` before a write can replace existing data. These rules apply in memory, across worker threads, and when calling Valkey storage directly.
+
 - Parents and tags are sets. Listing the same one twice changes nothing.
 - An entry cannot be its own parent. If its identifier appears in its own `parentIds`, the Provider removes it.
 - With several parents, deleting any one of them deletes the child, even when the others remain.
@@ -536,21 +538,21 @@ Passing values by reference means that a local Cache hands out the stored object
 
 A remote Cache connects during `initialize()`, in one attempt:
 
-1. It creates a `MessageChannel` and sends one of its two ports to the given thread with `postMessageToThread()`. The message carries the cache name and the Cache's identity.
+1. It creates a `MessageChannel` and sends one of its two ports and the cache name to the given thread with `postMessageToThread()`.
 2. The server in that thread listens for the process `workerMessage` event. It accepts the messages with its own name and ignores the others.
-3. The server answers on the received port with its own identity. This completes the handshake.
+3. Once the server has attached its request handler, it sends `plt.memoria.ready` on the received port. The Cache can now issue requests.
 
 The result is a star: each remote Cache has one private channel to the server, and Caches never talk to each other.
 
 There is no retry. `initialize()` fails with `MEMORIA_CONNECT_FAILED` when the message cannot be delivered, which is what happens when the thread does not exist or nothing listens there. It also fails when no answer arrives within `connectTimeout`. That is the case of a thread that listens for other reasons but has no server with that name, where the message would otherwise be ignored in silence.
 
-With `messagePort` there is nothing to locate. Whoever sets up the process calls `server.connect()`, which returns a `MessagePort`, delivers it to the other thread in any way it likes, and passes it to the Cache. The same handshake runs on that port, and it also reveals a port that is not attached to a server.
+With `messagePort` there is nothing to locate. Whoever sets up the process calls `server.connect()`, which returns a `MessagePort`, delivers it to the other thread in any way it likes, and passes it to the Cache. The server queues `plt.memoria.ready` when it attaches the port. The Cache waits for that confirmation without sending an opening message.
 
 Connecting by `threadId` requires Node.js `>= 22.22.0 || >= 24.6.0`.
 
 ### Messages
 
-Every message between a remote Cache and the server is a plain object with a `type`. A request carries an `id`, and its answer carries the same one.
+Every message between a remote Cache and the server is a plain object with a `type`. A provider request carries an `id`, and its answer carries the same one. The request also carries the calling Cache's `id` as `source`, so the Provider can attribute events without the Server keeping a client identity for each port.
 
 ```ts
 { type: 'plt.memoria.get', id: 42, ...payload }     // Request.
@@ -831,7 +833,7 @@ In both cases the Provider does not delete descendants and does not publish anyt
 | Values | Any type, for a local Cache | Must be serializable, also for a local Cache |
 | Clocks | One clock | Each Provider uses its own. A difference between hosts shifts freshness and expiration by the same amount |
 
-Several Providers of the same process can also use the same Storage, for example when every thread creates its own Cache with `new Cache({ storage })`. They behave towards each other exactly like Providers in different processes.
+Several Providers in the same process can share a backend. Give each Provider its own Storage instance with the same prefix and connection settings. Each instance has its own listener and lifecycle, just as it would in a different process.
 
 ## Errors
 
@@ -855,7 +857,7 @@ Every error has a code that does not change between versions. The underlying fai
 
 Some things are deliberately not errors: reading an entry that is missing or expired, and deleting something that does not exist.
 
-When several things fail during shutdown, all of them are kept in the error's cause. Failures while removing expired entries happen in the background, with no caller to receive them, so the Provider must report them through its own error reporting.
+After draining pending operations, `close()` attempts every owned cleanup step, including those for nested resources. It waits for all steps to settle. A single failure becomes the original `cause` of `MEMORIA_CLOSE_FAILED`; multiple failures become an `AggregateError` in `cause`, with its `errors` in cleanup order. Repeated calls return the same promise and do not rerun cleanup. The closed instance cannot be reopened. Background errors during expiration cleanup are reported with `process.emitWarning()` while the Provider is initialized.
 
 ## Future improvements
 
@@ -876,12 +878,12 @@ const provider = new Provider({
 
 | Option              | Meaning                                                                                     |
 | ------------------- | ------------------------------------------------------------------------------------------- |
-| `prefix`            | Cache prefix for every key and the event channel; required, and must not contain `{` or `}` |
+| `prefix`            | Required non-empty cache namespace; follows the same naming rules as entry identifiers |
 | Connection settings | Passed to the Valkey client                                                                 |
 | `tracking`          | `auto` by default; `native` or `pubsub` to force one implementation                         |
 | `serializer`        | Replacement for the default value serializer                                                |
 
-The design has not been validated against a real deployment yet.
+Integration tests exercise standalone servers and a three-primary cluster. They cover operations across slots, subscription reconnects, native tracking, and fallback when tracking is denied.
 
 ### The main idea
 
@@ -915,7 +917,7 @@ The design assumes a Valkey server that the application can neither configure no
 
 The Valkey client is `iovalkey`, declared as an optional peer dependency. Applications that only use the in-memory cache never install or load it.
 
-Publish/subscribe needs a connection of its own, so each `ValkeyStorage` has two: one for commands and one for subscriptions. They belong to the instance that created them and are closed with it.
+In standalone mode each `ValkeyStorage` owns one command connection and one subscription connection. In cluster mode the driver manages a pool for commands, and the storage opens a separate subscriber for each primary. Tracking redirects are node-local. The storage reconciles the subscribers when the slot map changes and disconnects them on close. Classic publications can arrive at every primary, so only one active subscriber forwards them; native tracking signals are processed on each primary.
 
 ### Keys
 
@@ -923,16 +925,16 @@ A cache uses four kinds of keys, all hashes:
 
 | Key, after `<prefix>:v<V>:` | Content                           | Expiration                                |
 | --------------------------- | --------------------------------- | ----------------------------------------- |
-| `entry:{<id>}`              | Metadata and value of the entry   | The whole key, at the entry's `expiresAt` |
-| `entry:{<id>}:children`     | One field per direct child        | Each field, at that child's `expiresAt`   |
-| `tag:<tag>`                 | One field per entry with that tag | Each field, at that entry's `expiresAt`   |
+| `entry::{<id>}`             | Metadata and value of the entry   | The whole key, at the entry's `expiresAt` |
+| `entry:children::{<id>}`    | One field per direct child        | Each field, at that child's `expiresAt`   |
+| `tag::<tag>`                | One field per entry with that tag | Each field, at that entry's `expiresAt`   |
 | `entries`                   | One field per entry               | Each field, at that entry's `expiresAt`   |
 
 The first holds the entry. The other three are indexes: they answer "which entries are children of this one", "which entries have this tag", and "which entries exist". In an index, the field name is an entry identifier and the field value is that entry's `updatedAt`, which is what listings are ordered by.
 
-Every key name, and the name of the event channel, has the form `<prefix>:v<V>:<rest>`. For example, entry `a` of cache `responses` with schema version 1 is at `responses:v1:entry:{a}`.
+Every key name, and the name of the event channel, has the form `<prefix>:v<V>:<rest>`. For example, the entry `user:1` is stored at `responses:v2:entry::{user:1}`, its children at `responses:v2:entry:children::{user:1}`, and the tag `group:1` at `responses:v2:tag::group:1`. The global index is `responses:v2:entries`. Version 2 starts with an empty cache and does not read, migrate, or delete version 1 keys.
 
-- `<prefix>` is the cache prefix. Two caches with different prefixes on the same Valkey are completely independent. It must not contain `{` or `}`, which have a meaning in cluster mode.
+- `<prefix>` is the cache namespace. Two caches with different prefixes on the same Valkey are completely independent.
 - `v<V>` is the version of this layout. A future incompatible layout uses a new version, and so never reads or damages keys written by an older one. Two versions under the same prefix behave as two separate caches.
 
 The entry hash has these fields:
@@ -955,13 +957,13 @@ The reasons behind this layout:
 - **Tags and parents are read from the entry itself**, so no per-entry reverse index is needed.
 - **Indexes are hashes**, not sets or sorted sets, because only hash fields can expire one by one. They are written with `HSETEX`, and writing a field again replaces its expiration.
 - **Persistent entries have no expiration** on their key or on their index fields. Only an explicit deletion removes them.
-- **Identifiers and tags can be any string.** They are encoded when used in key names, so that caller data is never mistaken for a separator.
+- **Names are stored verbatim.** `::` separates the key kind from its argument. Braces are reserved for the cluster hash tag. Index field names are the original identifiers, without quoting or encoding.
 
 ### Cluster mode
 
 In cluster mode, Valkey decides where a key lives from the text between the first `{` and `}` of its name, called the hash tag. The hash tag used here is the entry identifier.
 
-- The two keys of an entry, `entry:{<id>}` and `entry:{<id>}:children`, are stored on the same node. Different entries spread over the cluster.
+- The two keys of an entry, `entry::{<id>}` and `entry:children::{<id>}`, are stored on the same node. Different entries spread over the cluster.
 - Each index is a single key, placed independently. A heavily used tag is one large key on one node, and every write of the cache touches `entries`. If that becomes a bottleneck, `entries` can later be split into several keys without changing the rest of the design.
 - Every command addresses a single key, so no operation needs keys of different entries to be on the same node.
 - A write touches several nodes: the entry, the hash of each of its tags, the children hash of each of its parents, and `entries`. These steps are not atomic.
@@ -981,11 +983,11 @@ The Provider decides what to do, and `ValkeyStorage` runs the commands for one e
 4. `set()` with the complete entry.
 5. `publish()` with `update`, or with `create` when the first step found nothing.
 
-Inside `set()`, `ValkeyStorage` writes the entry hash with its expiration, and then the entry's field in `entries`, in each tag hash, and in each parent's children hash. The commands are sent together in a pipeline, but they are not atomic.
+Inside `set()`, `ValkeyStorage` pipelines the commands for the entry hash and its key expiration. It issues a separate field update for `entries`, each tag hash, and each parent's children hash. These indexes may be on different cluster slots. The storage starts the pipeline and index writes concurrently and waits for them before reporting success. `updateValidity()` uses the same split. Neither operation is atomic: a failure can leave some changes applied.
 
 The choice between `create` and `update` is best-effort: two Providers writing the same new entry at the same time can both publish `create`.
 
-**Deleting.** The Provider walks the descendants one level at a time, reading `entry:{<id>}:children` even when the parent entry does not exist. For each entry, after its descendants, it calls `delete()` and then `publish()` with `delete`, except for the entry being rewritten.
+**Deleting.** The Provider walks the descendants one level at a time, reading `entry:children::{<id>}` even when the parent entry does not exist. For each entry, after its descendants, it calls `delete()` and then `publish()` with `delete`, except for the entry being rewritten.
 
 Inside `delete()`, `ValkeyStorage`:
 
@@ -1028,11 +1030,11 @@ Each Provider keeps a local copy of the entries it has used. When another Provid
 
 **Native tracking is added when Valkey supports it.** During `initialize()` the Storage tries to turn it on. If Valkey refuses, publish/subscribe is used alone. The `tracking` option forces one or the other.
 
-- Tracking is used in broadcasting mode on the entry key prefix: Valkey signals every changed entry key of the cache, without remembering which keys each Provider has read.
+- Tracking broadcasts changes matching `<prefix>:v2:entry::{`. The receiver strips this exact prefix and the final `}` to recover the identifier. Changes to children and tag indexes do not match.
 - A tracking signal reaches the Provider as `invalidate`: the local copy is dropped and Caches are told nothing. This is also what happens when a key expires, so expiration looks the same to Caches with and without tracking.
 - When tracking is supported, it must be supported and turned on for every node of the cluster. A cluster where only some nodes support it is not handled.
 
-Publish/subscribe is implemented first, and native tracking second.
+With RESP2 the subscriber obtains its connection ID and enables `CLIENT TRACKING ON BCAST PREFIX … REDIRECT <id>` before subscribing to `__redis__:invalidate`. These notifications come from the server, not from Memoria's event publisher. On reconnect the subscriber obtains a new ID and restores its subscriptions.
 
 Two limits are worth knowing:
 
