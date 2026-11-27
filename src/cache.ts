@@ -183,14 +183,11 @@ export class Cache<T = unknown> extends Transport<T> {
 
     // A supplied provider belongs to the caller and must already be initialized.
     if (options.threadId === undefined && !options.messagePort) {
-      this.#provider = options.provider ?? this[kCreateProvider](options)
+      // Retain the owned provider across attempts. Closing it here would also
+      // permanently close the storage that the next attempt needs to reuse.
+      this.#provider ??= options.provider ?? this[kCreateProvider](options)
       if (!options.provider) {
-        try {
-          await this.#provider.initialize()
-        } catch (cause) {
-          await this.#provider.close()
-          throw cause
-        }
+        await this.#provider.initialize()
       } else if (!options.provider.initialized) {
         throw new MemoriaError('MEMORIA_NOT_INITIALIZED')
       }

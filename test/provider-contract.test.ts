@@ -28,7 +28,7 @@ test('calling the cache before initialize rejects', async () => {
   await assert.rejects(new Cache().get('a'), { code: 'MEMORIA_NOT_INITIALIZED' })
 })
 
-test('failed initialization closes the owned provider and preserves the cause', async t => {
+test('closing after failed initialization releases the owned provider exactly once', async t => {
   const provider = new Provider()
   const cause = new Error('startup failed')
   t.mock.method(provider, kInitialize, () => {
@@ -38,6 +38,8 @@ test('failed initialization closes the owned provider and preserves the cause', 
   const cache = new Cache()
   t.mock.method(cache, kCreateProvider, () => provider)
   await assert.rejects(cache.initialize(), { code: 'MEMORIA_INITIALIZATION_FAILED', cause })
+  assert.equal(close.mock.callCount(), 0)
+  await cache.close()
   assert.equal(close.mock.callCount(), 1)
 })
 

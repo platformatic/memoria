@@ -58,6 +58,7 @@ export class Provider<T = unknown> extends Lifecycle {
   #options: ProviderOptions<T>
   #storage?: Storage<T>
   #entries: Map<string, Entry<T>>
+  #fills: Map<string, symbol>
   #parents: Index
   #tags: Index
   #listeners: Set<CacheListener>
@@ -79,6 +80,7 @@ export class Provider<T = unknown> extends Lifecycle {
     this.#options = { ...options }
     this.#storage = options.storage
     this.#entries = new Map()
+    this.#fills = new Map()
     this.#parents = new Map()
     this.#tags = new Map()
     this.#listeners = new Set()
@@ -134,11 +136,23 @@ export class Provider<T = unknown> extends Lifecycle {
     validateName(id, 'id')
     let entry = this.#entries.get(id)
     if (this.#storage && !entry) {
-      entry = await this[kRunStorageOperation](() => this.#storage!.get(id, { withValue }))
+      if (!withValue) {
+        return this[kRunStorageOperation](() => this.#storage!.get(id, { withValue }))
+      }
 
-      // A metadata-only read cannot satisfy a later request for the value.
-      if (entry && withValue) {
-        this[kRemember](entry)
+      // Only an outstanding fill needs a token. A notification revokes it even
+      // when the entry is not cached yet; the in-flight caller still gets its snapshot.
+      const token = Symbol(id)
+      this.#fills.set(id, token)
+      try {
+        entry = await this[kRunStorageOperation](() => this.#storage!.get(id, { withValue }))
+        if (entry && this.#fills.get(id) === token) {
+          this[kRemember](entry)
+        }
+      } finally {
+        if (this.#fills.get(id) === token) {
+          this.#fills.delete(id)
+        }
       }
     }
 
@@ -162,8 +176,19 @@ export class Provider<T = unknown> extends Lifecycle {
 
   async [kWrite] (entry: Entry<T>) {
     if (this.#storage) {
-      await this[kRunStorageOperation](() => this.#storage!.set(entry))
-      this[kRemember](entry)
+      const token = Symbol(entry.id)
+      this.#fills.set(entry.id, token)
+      try {
+        await this[kRunStorageOperation](() => this.#storage!.set(entry))
+        if (this.#fills.get(entry.id) === token) {
+          this[kRemember](entry)
+        } else {
+          // A competing fill or invalidation won the race. Reload on the next read.
+          this.#entries.delete(entry.id)
+        }
+      } finally {
+        this.#fills.delete(entry.id)
+      }
     } else {
       // Expired entries can still occupy slots until the cleanup timer fires.
       if (!this.#entries.has(entry.id) && this.#entries.size >= (this.#options.maxEntries ?? Infinity)) {
@@ -458,8 +483,10 @@ export class Provider<T = unknown> extends Lifecycle {
 
   [kReceive] (event: StorageEvent) {
     if (event.id === null) {
+      this.#fills.clear()
       this.#entries.clear()
     } else {
+      this.#fills.delete(event.id)
       this.#entries.delete(event.id)
     }
 
@@ -490,6 +517,7 @@ export class Provider<T = unknown> extends Lifecycle {
   }
 
   [kForget] (entry: Entry<T>) {
+    this.#fills.delete(entry.id)
     this.#entries.delete(entry.id)
     this[kIndexEntry](this.#parents, entry.parentIds, entry.id, false)
     this[kIndexEntry](this.#tags, entry.tags, entry.id, false)
@@ -509,6 +537,9 @@ export class Provider<T = unknown> extends Lifecycle {
   async [kApplyValidity] (entry: Entry<T>, expiresAt: number | null, source: string) {
     if (this.#storage) {
       await this[kRunStorageOperation](() => this.#storage!.updateValidity(entry.id, expiresAt))
+      // A concurrent fill may have read the previous deadline.
+      this.#fills.delete(entry.id)
+      this.#entries.delete(entry.id)
     } else if (this.#entries.has(entry.id)) {
       this.#deadlines.set(entry.id, expiresAt)
       this[kSchedule]()

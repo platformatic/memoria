@@ -156,6 +156,25 @@ describe('Valkey/Redis integration', { timeout: 20000 }, () => {
     assert.equal(storage.initialized, false)
   })
 
+  test('an owned provider retries with the same Valkey storage after startup failure', async t => {
+    const cache = new Cache({ storage: new ValkeyStorage({ prefix, connection }) })
+    t.after(() => cache.close())
+    t.mock.method(
+      Redis.prototype,
+      'call',
+      async () => {
+        throw new Error('temporary backend failure')
+      },
+      { times: 1 }
+    )
+    await assert.rejects(cache.initialize(), { code: 'MEMORIA_STORAGE_ERROR' })
+
+    await cache.initialize()
+    await cache.set('retry', 42, { ttl: 60000 })
+    assert.equal((await cache.get('retry'))?.value, 42)
+    await cache.delete('retry')
+  })
+
   test('a driver ending before ready rejects initialization', async t => {
     t.mock.method(Redis.prototype, 'connect', async function (this: Redis) {
       this.emit('end')

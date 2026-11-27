@@ -172,3 +172,32 @@ test('a failed storage read retains the underlying cause', async t => {
   second.fail = true
   await assert.rejects(b.get('missing'), { code: 'MEMORIA_STORAGE_ERROR', cause: new Error('unavailable') })
 })
+
+for (const invalidation of ['update', 'global']) {
+  test(`a pending read cannot restore a stale copy after ${invalidation} invalidation`, async t => {
+    const { a, b, first, second } = await sharedCaches(t)
+    await a.set('key', 1)
+    const captured = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const get = second.get.bind(second)
+    t.mock.method(second, 'get', async (id: string, options: StorageGetOptions) => {
+      const snapshot = await get(id, options)
+      captured.resolve()
+      await release.promise
+      return snapshot
+    })
+
+    const pending = b.get('key')
+    await captured.promise
+    if (invalidation === 'update') {
+      await a.set('key', 2)
+    } else {
+      first.data.entries.get('key')!.value = 2
+      await first.publish({ type: 'invalidate', id: null })
+    }
+    release.resolve()
+    await pending
+    assert.equal((await b.get('key'))?.value, 2)
+    assert.equal(second.reads, 2)
+  })
+}
