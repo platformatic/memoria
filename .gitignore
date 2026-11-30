@@ -3,3 +3,4 @@ node_modules/
 dist/
 .npm-cache/
 coverage/
+!/pnpm-lock.yaml

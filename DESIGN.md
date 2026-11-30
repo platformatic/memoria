@@ -9,7 +9,7 @@ Memoria is a cache for Node.js in which entries can depend on each other. It is 
 - **How it is used.** Application code creates a `Cache` and calls its methods. That is the only class most code ever sees.
 - **Where the data lives.** In a `Provider`. By default a Cache creates its own, in its own thread. To share one cache among the threads of a process, one thread exposes its Provider through a `Server`, and the Caches of the other threads connect to it.
 - **Nothing is discovered or assumed.** A Cache is told explicitly what to use: its own Provider, a Provider it is given, a thread, or a message port.
-- **How it is shared between processes.** Optionally, the Provider is given a Storage. The only one designed so far is Valkey. Valkey then holds the data and each Provider keeps a local copy of what it has used.
+- **How it is shared between processes.** Use a `ValkeyProvider`. Valkey holds the data and each provider keeps a local copy of what it has used.
 - **How it is customized.** By subclassing the Provider. undici-cache-redis version 2 does this.
 - **Who uses it.** undici-cache-redis version 2, Watt, and cached components. See [Where it is used](#where-it-is-used).
 - **What it promises.** Very little: it is a cache, not a database. See [What you can rely on](#what-you-can-rely-on).
@@ -22,7 +22,7 @@ The first part of this document, up to [Breaking changes](#breaking-changes), ex
 Memoria is a generic library and knows nothing about its users. It is designed with three of them in mind.
 
 - **HTTP responses.** [undici-cache-redis](https://github.com/platformatic/undici-cache-redis) version 2 is built on Memoria. It is described in [Application to undici-cache-redis version 2](#application-to-undici-cache-redis-version-2).
-- **Watt.** Watt runs the applications of a runtime in separate threads of one process. Watt will create the cache, a Provider and a `Server`, in a dedicated thread: neither the main thread nor one of the application threads. Each application gets a Cache connected to it. All the applications then share one cache and, with a Storage, one set of connections to Valkey. Which thread hosts the cache is Watt's decision, which is why Memoria never assumes one.
+- **Watt.** Watt runs the applications of a runtime in separate threads of one process. Watt will create the cache, a Provider and a `Server`, in a dedicated thread: neither the main thread nor one of the application threads. Each application gets a Cache connected to it. All the applications then share one cache and, with a `ValkeyProvider`, one set of connections to Valkey. Which thread hosts the cache is Watt's decision, which is why Memoria never assumes one.
 - **Cached components.** Frameworks that cache rendered components, such as Next.js with Cache Components, need a store with expiration and invalidation by tag. Tags and parents cover both, so such a store can be built in the same way as the response cache: a Provider subclass with the framework's rules, and a Cache subclass with the interface the framework expects.
 
 None of these integrations is specified here, except the first. This document defines what they are built on.
@@ -119,18 +119,18 @@ Memoria uses the third. Its interesting operations span several entries: deletin
 
 - There are no copies to keep in sync inside a process.
 - The rules run in exactly one place, the Provider, whether it is called directly or through a server.
-- With a Storage, only the Provider connects to Valkey: one set of connections per process rather than one per thread.
+- With a `ValkeyProvider`, only the host provider connects to Valkey: one set of connections per process rather than one per thread.
 
 The price is the one in the table: a round trip per operation, and a cache that disappears if the hosting thread stops.
 
 ## Sharing a cache across processes
 
-A Provider alone covers one process. To share a cache between processes or hosts, the Provider is given a Storage:
+An in-memory Provider alone covers one process. To share a cache between processes or hosts, use a `ValkeyProvider`:
 
 ```ts
-const cache = new Cache({
-  storage: new ValkeyStorage({ prefix: "responses" }),
-});
+const provider = new ValkeyProvider({ prefix: 'responses' })
+await provider.connect()
+const cache = new Cache({ provider })
 ```
 
 ![Sharing a cache across processes](diagrams/storage.png)
@@ -156,7 +156,7 @@ Everything else is best-effort. In particular:
 
 | If you expect that... | What actually happens |
 | --- | --- |
-| Data survives a restart | Without a Storage it is lost with the Provider. With one, Valkey can still lose or evict it. |
+| Data survives a restart | In-memory data is lost with the provider. Valkey can still lose or evict shared data. |
 | A rewrite is atomic | It is a sequence of steps. Between the deletion of the old entry and the write of the new one, a reader gets a miss. |
 | Concurrent writes are isolated | The last one applied wins, and a concurrent deletion can remove an entry that was just written. |
 | A listing is a consistent picture | Entries can be missed or repeated while the cache changes. |
@@ -188,7 +188,7 @@ The rest of this document is reference material. It is organized by what the rea
 | Use the cache from application code | [Entries](#entries) and [Using the cache](#using-the-cache) |
 | Set up a cache in a process | [Mounting a cache](#mounting-a-cache) |
 | Add behavior of your own | [Extending Memoria](#extending-memoria) |
-| Write a new Storage | [Storage](#storage) |
+| Write a backend provider | [Backend providers](#backend-providers) |
 | Understand how data is kept in Valkey | [Valkey storage](#valkey-storage) |
 | See how undici-cache-redis uses all of this | [Application to undici-cache-redis version 2](#application-to-undici-cache-redis-version-2) |
 
@@ -224,7 +224,7 @@ export interface Entry<T = unknown> {
 
 All times are Unix timestamps in milliseconds. An entry with `staleAt` and `expiresAt` set to `null` never expires and is called persistent.
 
-A value can be anything as long as the Cache is local. A value that travels between threads, or is written to a Storage, must be of a type that the structured clone algorithm supports.
+A value can be anything in a local in-memory Cache. Values sent between threads must support structured cloning. Values written to Valkey must be supported by the configured serializer.
 
 A few details about parents and tags:
 
@@ -279,9 +279,9 @@ export type ListItem<T, O extends ListOptions> = O extends { withValues: true }
 
 export interface CacheAPI<T = unknown> {
   readonly id: string;
-  readonly initialized: boolean;
+  readonly connected: boolean;
 
-  initialize(): Promise<void>;
+  connect(): Promise<void>;
   close(): Promise<void>;
 
   get(id: string, options?: GetOptions): Promise<Entry<T> | undefined>;
@@ -312,11 +312,10 @@ export interface CacheAPI<T = unknown> {
   ): AsyncIterableIterator<ListItem<T, O>>;
 
   subscribe(listener: CacheListener): Unsubscribe;
-  onDisconnect(listener: DisconnectListener): Unsubscribe;
 }
 ```
 
-`Cache` implements this interface in every arrangement described in [Mounting a cache](#mounting-a-cache).
+`Cache` implements this interface in every arrangement described in [Mounting a cache](#mounting-a-cache) and extends `EventEmitter` for lifecycle events.
 
 ### Time to live
 
@@ -429,7 +428,7 @@ Every entry whose expiration actually changes emits `updateValidity`, including 
 
 Nothing is evicted to make room. When the cache is full, `set()` for a new identifier fails with `MEMORIA_FULL`. Before failing, the Provider removes the entries that have expired but have not been cleaned up yet. Rewriting an existing entry always works, since it does not add to the count. Parents that are named but do not exist are not counted.
 
-With a Storage this is different: see [Storage](#storage).
+For the Valkey behavior, see [Backend providers](#backend-providers).
 
 ### Events
 
@@ -452,7 +451,7 @@ export type Unsubscribe = () => void;
 | `update` | An existing entry was rewritten |
 | `updateValidity` | The expiration of an entry changed without a rewrite, on request or because of the bound |
 | `delete` | An entry was deleted, directly or as a descendant |
-| `expire` | An expired entry was removed. Only without a Storage |
+| `expire` | An expired entry was removed by an in-memory provider |
 
 One removal emits one event. Some cases are worth spelling out:
 
@@ -481,7 +480,6 @@ export interface ProviderOptions {
   staleTtl?: number;
   maxEntries?: number;
   expirationResolution?: number;
-  storage?: Storage;
 }
 
 export interface ServerOptions {
@@ -528,7 +526,7 @@ The methods of a Cache behave the same in both cases, with these exceptions:
 | --- | --- | --- |
 | How a call reaches the Provider | A direct method call | A message to the server, and one back |
 | Values | Passed by reference, of any type | Copied, and limited to what structured clone supports |
-| Connection failures | Cannot happen. `onDisconnect` listeners are never called | The server can be missing, stop, or not answer |
+| Connection failures | Cannot happen; there is no remote connection | The server can be missing, stop, or not answer |
 | Errors | The original error object | An error rebuilt with the same code |
 | `close()` | Closes the Provider only if the Cache created it | Closes only its own connection |
 
@@ -573,8 +571,8 @@ All three classes are started with `initialize()` and stopped with `close()`. On
 
 **Provider**
 
-- `initialize()` starts removing expired entries. With a Storage, it also initializes the Storage.
-- `close()` stops removing expired entries, completes the operations in progress, and closes the Storage. Caches and servers still using the Provider get `MEMORIA_CLOSED`.
+- The in-memory provider is ready after construction. A `ValkeyProvider` becomes ready after `connect()`.
+- `close()` stops accepting requests and waits for accepted ones. The Valkey provider then closes its connections.
 - A Provider does not keep its thread alive.
 
 **Server**
@@ -601,20 +599,18 @@ These situations concern remote Caches. A local Cache has no connection to lose.
 
 | What happens | Effect |
 | --- | --- |
-| The server stops, or its thread exits | The Cache notices the closed channel. Pending requests fail with `MEMORIA_DISCONNECTED`, disconnect listeners are called, and the Cache is closed for good: later operations fail with `MEMORIA_CLOSED` |
+| The server stops, or its thread exits | Pending requests fail with `MEMORIA_DISCONNECTED`. The Cache closes and emits `close` with the error. Later operations fail with `MEMORIA_CLOSED` |
 | A Cache stops, or its thread exits | The server notices the closed channel and forgets that Cache and its subscription. Changes already received from it are completed, cascades included, and their answers are discarded |
 | An operation fails in the Provider | The server answers with an error, and the Cache call rejects with the same code |
 | The server is alive but does not answer | The channel stays open, so requests would wait forever. `requestTimeout` optionally limits the wait and is off by default. A request that times out fails with `MEMORIA_TIMEOUT`, and its change may still have been applied |
 
-There is no automatic reconnection. Without a Storage the data is lost with the hosting thread anyway, so the application creates a new Cache once a server is available again.
+There is no automatic reconnection for a remote Cache. In-memory data is lost with the hosting thread, so the application creates a new Cache once a server is available again.
 
-```ts
-export type DisconnectListener = (error: Error) => void;
-```
+`connect` is emitted after the peer confirms readiness and `connected` becomes true. `close` is emitted once shutdown finishes, with no argument on a successful voluntary close or an `Error` if the transport was lost or cleanup failed. A failed handshake emits neither event.
 
 ### Removing expired entries
 
-This applies without a Storage. With one, the Storage removes expired entries by itself and the Provider runs no timer.
+This applies to the in-memory provider. Valkey removes expired entries itself, so `ValkeyProvider` runs no expiration timer.
 
 Reads refuse expired entries immediately. Physically removing them is a separate, later step, and works like this:
 
@@ -635,24 +631,22 @@ Behavior is customized by subclassing `Provider`. The rules live there and nowhe
 
 ### Overriding an operation
 
-Each cache operation is a Provider method named by a symbol. The methods are `kInitialize`, `kClose`, `kGet`, `kSet`, `kDelete`, `kList`, `kListByTags`, `kChildren`, `kLimitValidity`, `kExtendValidity`, and `kPublish`. The helpers they rely on for rules, traversal, and data access can be overridden in the same way.
+Each cache operation is a named `protected` Provider method. The methods include `closeResources`, `get`, `set`, `delete`, `list`, `listByTags`, `children`, `limitValidity`, `extendValidity`, and `publish`. The helpers they rely on for rules, traversal, and data access can be overridden in the same way.
 
 ```ts
-export const kGet = Symbol('plt.memoria.provider.get')
-
 // Inside a Provider subclass:
-[kGet] (id: string, options: GetOptions): Promise<Entry<T> | undefined> {
-  return super[kGet](id, options)
+protected override get (id: string, options: GetOptions): Promise<Entry<T> | undefined> {
+  return super.get(id, options)
 }
 ```
 
-Symbols are used as a convention for "protected": the methods are not part of the public interface, yet a subclass in another package can reach them. They are declared in the modules that own them and exported from the package entry points.
+TypeScript allows subclasses to call and override protected hooks without exposing them in the public interface. The modifier is erased at runtime.
 
 A few of these methods deserve a note:
 
 - The listing methods receive the offset and the size of the requested batch.
-- `[kPublish](event)` sees every event. Overriding it lets a subclass observe or extend what is published without needing a Cache.
-- `[kLimitValidity](id, expiresAt, context)` and `[kExtendValidity](id, expiresAt)` are the two halves of `updateValidity()`, which picks one after comparing the requested expiration with the current one. A subclass can call them directly. Each does nothing when asked to move an expiration in the wrong direction. The Provider itself uses `[kLimitValidity]()` to apply the expiration bound when an entry is written.
+- `publish(event)` sees every event generated by the provider. Overriding it lets a subclass observe or extend what is published without needing a Cache.
+- `limitValidity(id, expiresAt, context)` and `extendValidity(id, expiresAt)` are the two halves of `updateValidity()`, which picks one after comparing the requested expiration with the current one. A subclass can call them directly. Each does nothing when asked to move an expiration in the wrong direction. The Provider itself uses `limitValidity()` to apply the expiration bound when an entry is written.
 
 ### Adding an operation
 
@@ -660,39 +654,34 @@ A new operation is a new request type that a Cache subclass sends and a Provider
 
 ```ts
 class ResponseCache extends Cache {
-  findVariant(request) {
-    return this[kRequest]("response-cache.find-variant", { request });
-  }
-
-  [kCreateProvider](options) {
-    return new ResponseProvider(options);
+  findVariant (key: string): Promise<unknown> {
+    return this.request('response-cache.find-variant', { key })
   }
 }
 
 class ResponseProvider extends Provider {
-  [kHandle](message, peer) {
-    if (message.type === "response-cache.find-variant") {
-      return this.#findVariant(message.request);
+  protected override async handle (message: Request, peer: string): Promise<unknown> {
+    if (message.type === 'response-cache.find-variant') {
+      return this.get(message.key!, {})
     }
 
-    return super[kHandle](message, peer);
+    return super.handle(message, peer)
   }
 }
 ```
 
-The same code works for local and remote Caches, because `[kRequest]()` hides the difference: a local Cache calls the Provider's `[kHandle]()` directly, and a remote Cache sends a message that the server passes to the same method.
+The same code works for local and remote Caches: `request()` dispatches locally or sends a message to the server, and both routes reach the Provider's `handle()` method.
 
 | Method                       | On                | Purpose                                                          |
 | ---------------------------- | ----------------- | ---------------------------------------------------------------- |
-| `[kRequest](type, payload)`  | `Cache`           | Sends a request to the Provider and resolves with its result     |
-| `[kHandle](message, peer)`   | `Provider`        | Dispatches a request by type and returns its result              |
-| `[kCreateProvider](options)` | `Cache`           | Creates the Provider that `new Cache()` uses when none is passed |
-| `[kSerialize](message)`      | `Cache`, `Server` | Returns `{ message, transferList }` before a message is posted   |
-| `[kDeserialize](message)`    | `Cache`, `Server` | Applied to every received message                                |
+| `request(type, payload)`    | `Cache`           | Sends a request to the Provider and resolves with its result     |
+| `handle(message, peer)`     | `Provider`        | Dispatches a request by type and returns its result              |
+| `serialize(message)`        | `Cache`, `Server` | Returns `{ message, transferList }` before a message is posted   |
+| `deserialize(message)`      | `Cache`, `Server` | Applied to every received message                                |
 
-`[kSerialize]()` and `[kDeserialize]()` are used only between threads. A local Cache never calls them.
+`serialize()` and `deserialize()` are used only between threads. A local Cache never calls them.
 
-`[kCreateProvider]()` matters only for `new ResponseCache()`. When a Provider is shared between threads, whoever sets up the process creates the `ResponseProvider` itself and gives it to the server.
+Pass a `ResponseProvider` to the Cache for local use or to the server when sharing it between threads.
 
 ### Following dependencies
 
@@ -705,16 +694,16 @@ export interface TraversalContext {
   reason: 'delete' | 'replace' | 'expire' | 'limit' | 'children'
 }
 
-// Symbol method signatures inside Provider:
-[kDelete](id: string, context: TraversalContext): Promise<void>
+// Protected method signatures inside Provider:
+protected delete (id: string, context: TraversalContext): Promise<void>
 
-[kLimitValidity](
+protected limitValidity (
   id: string,
   expiresAt: number,
   context: TraversalContext
 ): Promise<void>
 
-[kChildren](
+protected children (
   id: string,
   options: ChildrenOptions,
   context: TraversalContext
@@ -731,109 +720,46 @@ The operation that starts a walk creates the context once and passes it unchange
 | ---------- | -------------------------------------------- | -------------------------------------- |
 | `delete`   | `delete()`                                   | Yes                                    |
 | `replace`  | `set()` on an existing entry                 | Yes                                    |
-| `expire`   | Removal of an expired entry, without Storage | No                                     |
-| `limit`    | `[kLimitValidity]()`                         | Yes, while a descendant expires later  |
+| `expire`   | In-memory removal of an expired entry        | No                                     |
+| `limit`    | `limitValidity()`                            | Yes, while a descendant expires later  |
 | `children` | `children()` with `recursive: true`          | Yes                                    |
 
 `replace` behaves like `delete` with one difference: no `delete` event is emitted for `target`, because its rewrite is announced by `update`. Descendants still emit `delete`.
 
-During `delete` and `replace`, each descendant goes through `[kDelete]()` again, so an override sees every entry. An override can also select more entries to delete, for example through `[kListByTags]()`, and walk them with the same context. This is how a subclass implements invalidation by tag. The Provider never has to compute a complete dependency graph when entries are written.
+During `delete` and `replace`, each descendant goes through `delete()` again, so an override sees every entry. An override can also select more entries to delete, for example through `listByTags()`, and walk them with the same context. This is how a subclass implements invalidation by tag. The Provider never has to compute a complete dependency graph when entries are written.
 
 Deletion completes even when no Cache is listening for events.
 
-## Storage
+## Backend providers
 
-A Storage lets Providers in different processes share one cache. It is passed as an option rather than built as a Provider subclass, so any Storage works with any Provider subclass.
+`ValkeyProvider` extends `Provider`. It overrides the data-access and publication hooks but inherits dependency traversal and expiration rules. The local entry map belongs to `Provider`; the Valkey subclass uses it for read-through copies without changing the in-memory indexes or scheduling expiration timers.
 
-The division of work is simple: **the Provider decides, the Storage executes**. The Storage is asked to do one small thing to one entry at a time. It never reads parents, never walks descendants, and never applies a rule.
+`connect()` loads the optional driver and establishes command and subscription connections. A missing driver fails with `MEMORIA_MISSING_DEPENDENCY`. `close()` stops accepting requests before waiting for accepted requests and releasing the connections.
 
-```ts
-export type StorageEvent =
-  | {
-      type: "create" | "update" | "delete" | "updateValidity";
-      id: string;
-      source: string;
-    }
-  | { type: "invalidate"; id: string | null };
-
-export type StorageListener = (event: StorageEvent) => void;
-
-export interface StorageGetOptions {
-  withValue?: boolean;
-}
-
-export interface StorageListOptions {
-  offset: number;
-  limit: number;
-  withValues?: boolean;
-}
-
-export interface Storage<T = unknown> {
-  readonly initialized: boolean;
-  initialize(): Promise<void>;
-  close(): Promise<void>;
-  subscribe(listener: StorageListener): void;
-
-  get(id: string, options?: StorageGetOptions): Promise<Entry<T> | undefined>;
-  set(entry: Entry<T>): Promise<void>;
-  delete(id: string): Promise<void>;
-  updateValidity(id: string, expiresAt: number | null): Promise<void>;
-
-  list(options: StorageListOptions): Promise<(string | Entry<T>)[]>;
-  listByTags(
-    tags: TagFilter,
-    options: StorageListOptions,
-  ): Promise<(string | Entry<T>)[]>;
-  children(
-    id: string,
-    options: StorageListOptions,
-  ): Promise<(string | Entry<T>)[]>;
-
-  publish(event: CacheEvent): Promise<void>;
-}
-```
-
-### What each method does
-
-| Method | What the Storage does | What the Provider has already done, or does afterwards |
-| --- | --- | --- |
-| `get()` | Returns one entry, or `undefined`. Without `withValue` it returns metadata only and does not load the value | Decides whether the entry is fresh, stale, or expired |
-| `set()` | Writes one complete entry and its index references | Has limited `expiresAt` and deleted the previous entry |
-| `delete()` | Removes one entry and its index references. A missing entry is not an error | Calls it once for each entry of the cascade |
-| `updateValidity()` | Sets the expiration of one entry and of its index references to the given value, whatever the current one is. `null` makes the entry persistent. Does nothing when the entry is missing | Has read the current expirations and decided whether to lower or raise, by how much, and on which descendants |
-| `list()`, `listByTags()`, `children()` | Return one batch ordered by `updatedAt`: identifiers, or complete entries with `withValues`. `children()` returns direct children only, also for a parent that does not exist | Handles recursion |
-| `publish()` | Forwards an event to the other Providers that share the cache | Calls it from `[kPublish]()` only for changes it made itself, never for events it received, so nothing is published twice |
-
-The Provider initializes the Storage during its own `initialize()`, unless it is already initialized, and closes it during `close()`. A Storage operation that fails makes the Cache's operation fail with `MEMORIA_STORAGE_ERROR`.
-
-Storage implementations are separate entry points of the package, and they load their driver with `await import()` during `initialize()`. Importing Memoria therefore never loads a driver. A driver that is not installed makes initialization fail with `MEMORIA_MISSING_DEPENDENCY`.
-
-### What the Storage tells the Provider
-
-The Provider registers a listener with `subscribe()`. It does so before initializing the Storage, so that it never keeps a local copy of an entry whose changes it could miss.
+### Peer events and invalidation
 
 | Event | Meaning | What the Provider does |
 | --- | --- | --- |
 | `create`, `update`, `delete`, `updateValidity` | Another Provider made that change | Drops its local copy of the entry and passes the event to its Caches |
-| `invalidate` | The local copy of an entry can no longer be trusted, and the Storage cannot say why. With a `null` identifier, this applies to the whole local copy | Drops the local copy and tells Caches nothing |
+| `invalidate` | The local copy of an entry can no longer be trusted. A `null` identifier applies to all entries | Drops the affected local copies without telling Caches |
 
 In both cases the Provider does not delete descendants and does not publish anything again. The Provider that made the change has already done that.
 
-### How the Provider changes with a Storage
+### In-memory and Valkey providers
 
-| Aspect | Without a Storage | With a Storage |
+| Aspect | `Provider` | `ValkeyProvider` |
 | --- | --- | --- |
-| Where the cache is | In the Provider's memory | In the Storage. The Provider's memory is a local copy of the entries it has read or written |
-| `get()` | From memory | From the local copy, then from the Storage on a local miss |
-| Listing | From memory | Always from the Storage, because other processes write to it and the local copy is incomplete |
-| Writes and deletions | In memory | In the Storage first, then in the local copy. Cascades still run in the Provider, entry by entry, exactly as without a Storage |
-| `maxEntries` | Limits the cache; `set()` can fail with `MEMORIA_FULL` | Limits the local copy of this Provider only. A write always reaches the Storage and is simply not kept locally when there is no room. `MEMORIA_FULL` never happens |
-| Expired entries | Removed by the Provider's timer, with an `expire` event | Removed by the Storage, with no timer and no `expire` event. Reads still refuse expired entries immediately |
+| Where the cache is | In memory | In Valkey, with local copies of entries read or written |
+| `get()` | From memory | From the local copy, then from Valkey on a miss |
+| Listing | From memory | Always from Valkey, because the local copy is incomplete |
+| Writes and deletions | In memory | Applied to Valkey; cascades still run entry by entry |
+| `maxEntries` | Limits the cache; `set()` can fail with `MEMORIA_FULL` | Limits local copies only. A write can reach Valkey even when the local copy is full |
+| Expired entries | Removed by the Provider's timer, with an `expire` event | Removed by Valkey, without a local timer or `expire` event |
 | Events from other processes | There are none | Arrive through the listener, as described above |
 | Values | Any type, for a local Cache | Must be serializable, also for a local Cache |
 | Clocks | One clock | Each Provider uses its own. A difference between hosts shifts freshness and expiration by the same amount |
 
-Several Providers in the same process can share a backend. Give each Provider its own Storage instance with the same prefix and connection settings. Each instance has its own listener and lifecycle, just as it would in a different process.
+Several Valkey providers can share a backend. Give them the same prefix and connection settings. Each instance owns its own connections and lifecycle.
 
 ## Errors
 
@@ -850,9 +776,9 @@ Every error has a code that does not change between versions. The underlying fai
 | `MEMORIA_TIMEOUT`               | A request exceeded `requestTimeout`                                          |
 | `MEMORIA_UNKNOWN_MESSAGE`       | The Provider received a request type it does not handle                      |
 | `MEMORIA_SERIALIZATION_FAILED`  | A message or value could not be serialized or cloned                         |
-| `MEMORIA_FULL`                  | A new entry was rejected because `maxEntries` was reached, without a Storage |
-| `MEMORIA_STORAGE_ERROR`         | A Storage operation failed                                                   |
-| `MEMORIA_MISSING_DEPENDENCY`    | A Storage driver is not installed                                            |
+| `MEMORIA_FULL`                  | A new entry was rejected because the in-memory provider reached `maxEntries` |
+| `MEMORIA_STORAGE_ERROR`         | A backend operation failed                                                   |
+| `MEMORIA_MISSING_DEPENDENCY`    | The optional Valkey driver is not installed                                  |
 | `MEMORIA_CLOSE_FAILED`          | Resource shutdown failed                                                     |
 
 Some things are deliberately not errors: reading an entry that is missing or expired, and deleting something that does not exist.
@@ -868,12 +794,11 @@ After draining pending operations, `close()` attempts every owned cleanup step, 
 
 ## Valkey storage
 
-`ValkeyStorage` is the Storage that keeps a cache in Valkey. It follows the contract described in [Storage](#storage).
+`ValkeyProvider` keeps a cache in Valkey. See [Backend providers](#backend-providers) for how it differs from the in-memory provider.
 
 ```ts
-const provider = new Provider({
-  storage: new ValkeyStorage({ prefix: "responses" }),
-});
+const provider = new ValkeyProvider({ prefix: 'responses' })
+await provider.connect()
 ```
 
 | Option              | Meaning                                                                                     |
@@ -917,7 +842,7 @@ The design assumes a Valkey server that the application can neither configure no
 
 The Valkey client is `iovalkey`, declared as an optional peer dependency. Applications that only use the in-memory cache never install or load it.
 
-In standalone mode each `ValkeyStorage` owns one command connection and one subscription connection. In cluster mode the driver manages a pool for commands, and the storage opens a separate subscriber for each primary. Tracking redirects are node-local. The storage reconciles the subscribers when the slot map changes and disconnects them on close. Classic publications can arrive at every primary, so only one active subscriber forwards them; native tracking signals are processed on each primary.
+In standalone mode each `ValkeyProvider` owns one command connection and one subscription connection. In cluster mode the driver manages a pool for commands, and the provider opens a separate subscriber for each primary. Tracking redirects are node-local. The provider reconciles the subscribers when the slot map changes and disconnects them on close. Classic publications can arrive at every primary, so only one active subscriber forwards them; native tracking signals are processed on each primary.
 
 ### Keys
 
@@ -971,11 +896,11 @@ In cluster mode, Valkey decides where a key lives from the text between the firs
 
 ### What each operation does in Valkey
 
-The Provider decides what to do, and `ValkeyStorage` runs the commands for one entry at a time.
+The base provider decides what to do, and `ValkeyProvider` runs the commands for one entry at a time.
 
 **Reading.** On a local miss the Provider calls `get()`, which loads the entry hash. When the value is not needed, every field except `value` is requested.
 
-**Writing.** The Provider performs these steps, each with one Storage call:
+**Writing.** The provider performs these steps:
 
 1. `get()` without the value, to learn whether the entry exists and keep its `createdAt`.
 2. For a rewrite, `delete()` for the previous entry and for each of its descendants.
@@ -983,13 +908,13 @@ The Provider decides what to do, and `ValkeyStorage` runs the commands for one e
 4. `set()` with the complete entry.
 5. `publish()` with `update`, or with `create` when the first step found nothing.
 
-Inside `set()`, `ValkeyStorage` pipelines the commands for the entry hash and its key expiration. It issues a separate field update for `entries`, each tag hash, and each parent's children hash. These indexes may be on different cluster slots. The storage starts the pipeline and index writes concurrently and waits for them before reporting success. `updateValidity()` uses the same split. Neither operation is atomic: a failure can leave some changes applied.
+Inside `write()`, `ValkeyProvider` pipelines the commands for the entry hash and its key expiration. It issues a separate field update for `entries`, each tag hash, and each parent's children hash. These indexes may be on different cluster slots. The provider starts the pipeline and index writes concurrently and waits for them before reporting success. `applyValidity()` uses the same split. Neither operation is atomic: a failure can leave some changes applied.
 
 The choice between `create` and `update` is best-effort: two Providers writing the same new entry at the same time can both publish `create`.
 
 **Deleting.** The Provider walks the descendants one level at a time, reading `entry:children::{<id>}` even when the parent entry does not exist. For each entry, after its descendants, it calls `delete()` and then `publish()` with `delete`, except for the entry being rewritten.
 
-Inside `delete()`, `ValkeyStorage`:
+Inside `forget()`, `ValkeyProvider`:
 
 1. Reads `parentIds` and `tags` from the entry hash.
 2. Removes the entry's field from each tag hash, from each parent's children hash, and from `entries`.
@@ -997,11 +922,11 @@ Inside `delete()`, `ValkeyStorage`:
 
 The entry keys go last, so an interrupted deletion leaves behind the information needed to finish it.
 
-**Changing an expiration.** Inside `updateValidity()`, `ValkeyStorage` reads `parentIds` and `tags` from the entry hash. It then sets the new expiration on the entry key and on the entry's field in `entries`, in each tag hash, and in each parent's children hash, and rewrites the `expiresAt` field. With `null`, it removes those expirations instead. The Provider then calls `publish()` with `updateValidity`. Reading and updating are separate commands, so a change made by another Provider in between can be overwritten.
+**Changing an expiration.** Inside `applyValidity()`, `ValkeyProvider` reads `parentIds` and `tags` from the entry hash. It then sets the new expiration on the entry key and on the entry's field in `entries`, in each tag hash, and in each parent's children hash, and rewrites the `expiresAt` field. With `null`, it removes those expirations instead. The provider then calls `publish()` with `updateValidity`. Reading and updating are separate commands, so a change made by another provider in between can be overwritten.
 
 **Applying the expiration bound.** When an entry is written, the limit comes from step 3 above. The other case is a parent written for the first time while children already name it. The Provider then lists the children, reads the `expiresAt` of each one, and calls `updateValidity()` only for those that expire later than the parent. It continues with the children of each child it changed. A child left unchanged is not explored further, since its descendants already expire early enough. This is the only time a write walks down the hierarchy.
 
-**Listing.** A hash has no order and cannot be read by position. `ValkeyStorage` therefore reads the whole index, orders it by `updatedAt` itself, and then cuts out the requested batch.
+**Listing.** A hash has no order and cannot be read by position. `ValkeyProvider` therefore reads the whole index, orders it by `updatedAt` itself, and then cuts out the requested batch.
 
 - `list()` reads `entries`.
 - `children()` reads the parent's children hash.
@@ -1009,7 +934,7 @@ The entry keys go last, so an interrupted deletion leaves behind the information
 
 Every batch of an iterator repeats this work, which is acceptable for an operation meant for debugging and management.
 
-Before returning an entry, `ValkeyStorage` checks that it still exists. A field found in an index without its entry is an orphan, left behind by an eviction or by an interrupted deletion, and is removed on the spot. The `expired` option has no effect, because Valkey has already removed expired entries.
+Before returning an entry, `ValkeyProvider` checks that it still exists. A field found in an index without its entry is an orphan, left behind by an eviction or by an interrupted deletion, and is removed on the spot. The `expired` option has no effect, because Valkey has already removed expired entries.
 
 ### Keeping local copies up to date
 
@@ -1028,7 +953,7 @@ Each Provider keeps a local copy of the entries it has used. When another Provid
 - Every Provider publishes the events of its own changes on a single channel under the cache prefix. A message carries the event type, the entry identifier, the `source` of the change, and the identity of the publishing Provider.
 - A Provider that receives a message from another Provider drops its local copy of that entry, since the message does not contain the value, and passes the event to its Caches. It ignores its own messages.
 
-**Native tracking is added when Valkey supports it.** During `initialize()` the Storage tries to turn it on. If Valkey refuses, publish/subscribe is used alone. The `tracking` option forces one or the other.
+**Native tracking is added when Valkey supports it.** During `connect()` the provider tries to turn it on. If Valkey refuses, publish/subscribe is used alone. The `tracking` option forces one or the other.
 
 - Tracking broadcasts changes matching `<prefix>:v2:entry::{`. The receiver strips this exact prefix and the final `}` to recover the identifier. Changes to children and tag indexes do not match.
 - A tracking signal reaches the Provider as `invalidate`: the local copy is dropped and Caches are told nothing. This is also what happens when a key expires, so expiration looks the same to Caches with and without tracking.
@@ -1038,7 +963,7 @@ With RESP2 the subscriber obtains its connection ID and enables `CLIENT TRACKING
 
 Two limits are worth knowing:
 
-- **Delivery is at most once.** When the subscription connection is interrupted, some events may have been missed. The Storage then emits `invalidate` with a `null` identifier, and the Provider empties its whole local copy before using it again.
+- **Delivery is at most once.** When the subscription connection is interrupted, some events may have been missed. The provider invalidates its whole local copy before using it again.
 - **Without native tracking, two changes go unnoticed**, because nobody publishes a message for them: Valkey evicting a key under memory pressure, and a program other than Memoria writing to the cache keys. A local copy then stays in use until its own expiration.
 
 Expiration itself needs no signal: the Provider knows the `expiresAt` of every entry it holds locally.
@@ -1053,7 +978,7 @@ Operations made of several commands are not transactional, so an interruption ca
 
 [undici-cache-redis](https://github.com/platformatic/undici-cache-redis) is a response cache for Undici backed by Valkey, with a cache manager, response variants, invalidation by tag, and local tracking. Version 2 will be built on Memoria:
 
-- a `Provider` subclass that holds the rules about responses, configured with `ValkeyStorage`;
+- a `ValkeyProvider` subclass that holds the rules about responses;
 - a `Cache` subclass that exposes the Undici store and the management interface.
 
 This section describes how the behavior of the library maps to Memoria. The public interface of version 2 and its migration tooling are defined with its implementation, not here.
@@ -1074,7 +999,7 @@ The hierarchy gives deletion for free: deleting a method entry removes every var
 
 Group entries are real entries with an expiration, so that none is left behind when its last variant is gone. A group entry expires when the longest-lived of its children does:
 
-- Before writing a variant, the adapter creates the group entries that are missing. When the variant expires later than they do, it extends them with `[kExtendValidity]()`, from hostname down to method. The order matters, because an entry cannot be extended beyond its parents.
+- Before writing a variant, the adapter creates the group entries that are missing. When the variant expires later than they do, it extends them with `extendValidity()`, from hostname down to method. The order matters, because an entry cannot be extended beyond its parents.
 - A persistent variant makes its three group entries persistent.
 - The expiration of a group entry only grows. Deleting its longest-lived variant does not shorten it: the group entry just expires later than strictly needed.
 

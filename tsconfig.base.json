@@ -2,9 +2,6 @@
   "extends": "@platformatic/tsconfig",
   "compilerOptions": {
     "types": ["node"],
-    "declaration": true,
-    "outDir": "dist",
-    "rootDir": "src"
-  },
-  "include": ["src/**/*.ts"]
+    "declaration": true
+  }
 }

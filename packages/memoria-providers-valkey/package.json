@@ -1,0 +1,29 @@
+{
+  "name": "@platformatic/memoria-providers-valkey",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "A Valkey provider for Memoria",
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "node --test --test-reporter=cleaner-spec-reporter 'test/**/*.test.ts'",
+    "test:coverage": "c8 -c ../../c8.config.json node --test --test-reporter=cleaner-spec-reporter 'test/**/*.test.ts'"
+  },
+  "dependencies": {
+    "iovalkey": "^0.4.0"
+  },
+  "peerDependencies": {
+    "@platformatic/memoria": "workspace:^"
+  },
+  "devDependencies": {
+    "@platformatic/memoria": "workspace:^"
+  }
+}
