@@ -3,6 +3,11 @@
   "version": "0.1.0",
   "type": "module",
   "description": "A Valkey provider for Memoria",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/platformatic/memoria.git",
+    "directory": "packages/memoria-providers-valkey"
+  },
   "files": [
     "dist"
   ],

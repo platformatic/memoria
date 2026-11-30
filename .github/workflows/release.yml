@@ -1,0 +1,63 @@
+name: Publish releases
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version number or patch, minor, major'
+        required: true
+        type: string
+      prerelease:
+        description: 'Release as pre-release'
+        required: false
+        type: boolean
+        default: false
+
+jobs:
+  release-npm:
+    if: github.ref_type == 'branch'
+    runs-on: ubuntu-latest
+    environment: main
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24.x'
+          registry-url: 'https://registry.npmjs.org'
+      - run: npm install npm -g
+      - name: pnpm install
+        uses: nick-fields/retry@ad984534de44a9489a53aefd81eb77f87c70dc60 # v4.0.0
+        with:
+          max_attempts: 10
+          timeout_minutes: 15
+          retry_on: error
+          command: pnpm install --frozen-lockfile
+      - name: Bump and commit the release version
+        id: version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          node scripts/bump-version.js "$INPUT_VERSION" "$GITHUB_ACTOR"
+          version=$(node -p "require('./package.json').version")
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
+      - name: Push the release commit
+        run: git push origin "HEAD:$GITHUB_REF"
+      - name: Publish packages to npm
+        env:
+          DIST_TAG: ${{ inputs.prerelease && 'next' || 'latest' }}
+        run: pnpm -r publish --access public --tag "$DIST_TAG" --publish-branch "$GITHUB_REF_NAME"
+      - name: Create release notes
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          options=()
+          if [ "$PRERELEASE" = 'true' ]; then
+            options+=(-p)
+          fi
+          pnpx @matteo.collina/release-notes -t "v$RELEASE_VERSION" -r memoria -o platformatic "${options[@]}" -c "$(git rev-parse HEAD)"

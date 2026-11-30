@@ -132,7 +132,7 @@ An unexpected disconnect rejects pending requests with `MEMORIA_DISCONNECTED` an
 
 ## Provider and Server
 
-`new Provider<T>(options?: ProviderOptions)` holds one cache and applies its dependency rules. `provider.subscribe(listener: CacheListener)` returns an unsubscribe function. Use `new Cache({ provider })` to read or write from the hosting thread.
+`createProvider<T>(options?: ProviderOptions)` returns a ready in-memory provider. Use `new Cache({ provider })` to read or write from the hosting thread. `provider.subscribe(listener: CacheListener)` returns an unsubscribe function. Subclass `Provider` to customize its behavior.
 
 | Provider option | Default | Meaning |
 | --- | --- | --- |
@@ -168,7 +168,7 @@ Pass `name: 'responses'` on both sides to use a named server. The thread-ID path
 
 ## Shared storage with Valkey or Redis
 
-Use Valkey 9+ or Redis 8+ and install the provider package. It includes the `iovalkey` driver and loads it when `connect()` runs. Call `await provider.connect()` before using the cache or starting a server with that provider. Until the connection and subscriptions are ready, operations fail with `MEMORIA_NOT_INITIALIZED`.
+Use Valkey 9+ or Redis 8+ and install the provider package. `await createValkeyProvider(options)` loads the driver and waits for the connection and subscriptions before returning the provider. If you construct a `ValkeyProvider` yourself, call `await provider.connect()` before using it.
 
 ```sh
 pnpm add @platformatic/memoria @platformatic/memoria-providers-valkey
@@ -176,13 +176,12 @@ pnpm add @platformatic/memoria @platformatic/memoria-providers-valkey
 
 ```ts
 import { Cache } from '@platformatic/memoria'
-import { ValkeyProvider } from '@platformatic/memoria-providers-valkey'
+import { createValkeyProvider } from '@platformatic/memoria-providers-valkey'
 
-const provider = new ValkeyProvider({
+const provider = await createValkeyProvider({
   prefix: 'responses',
   connection: { host: 'localhost', port: 6379 }
 })
-await provider.connect()
 const cache = new Cache({ provider })
 ```
 

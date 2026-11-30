@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { registerHooks } from 'node:module'
 import { test } from 'node:test'
-import { ValkeyProvider } from '../src/index.ts'
+import { createValkeyProvider } from '../src/index.ts'
 
 for (const [code, expected] of [
   ['ERR_MODULE_NOT_FOUND', 'MEMORIA_MISSING_DEPENDENCY'],
@@ -18,7 +18,6 @@ for (const [code, expected] of [
       }
     })
     t.after(() => hook.deregister())
-    const provider = new ValkeyProvider({ prefix: 'optional' })
-    await assert.rejects(provider.connect(), { code: expected, cause })
+    await assert.rejects(createValkeyProvider({ prefix: 'optional' }), { code: expected, cause })
   })
 }

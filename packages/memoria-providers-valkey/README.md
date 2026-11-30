@@ -8,11 +8,10 @@ pnpm add @platformatic/memoria @platformatic/memoria-providers-valkey
 
 ```ts
 import { Cache } from '@platformatic/memoria'
-import { ValkeyProvider } from '@platformatic/memoria-providers-valkey'
+import { createValkeyProvider } from '@platformatic/memoria-providers-valkey'
 
-const provider = new ValkeyProvider({ prefix: 'responses' })
+const provider = await createValkeyProvider({ prefix: 'responses' })
 try {
-  await provider.connect()
   const cache = new Cache({ provider })
   try {
     await cache.set('user:1', { name: 'Ada' })

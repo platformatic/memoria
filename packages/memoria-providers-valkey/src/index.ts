@@ -125,7 +125,6 @@ export class ValkeyProvider<T = unknown> extends Provider<T> {
       }
 
       // An invalidation can arrive before a read finishes and must prevent a stale fill.
-      // HUMAN: Che è sta roba?
       const sequence = ++this.#localUpdateSequence
       this.#pendingLocalUpdates.set(id, sequence)
 
@@ -790,4 +789,12 @@ export class ValkeyProvider<T = unknown> extends Provider<T> {
     }
     return page
   }
+}
+
+export async function createValkeyProvider<T = unknown> (
+  options: ValkeyProviderOptions<T>
+): Promise<ValkeyProvider<T>> {
+  const provider = new ValkeyProvider<T>(options)
+  await provider.connect()
+  return provider
 }

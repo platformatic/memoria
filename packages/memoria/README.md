@@ -18,4 +18,4 @@ try {
 }
 ```
 
-See the [Memoria repository](https://github.com/platformatic/memoria) for the API and setup examples.
+Use `createProvider(options)` when you want to construct and share an in-memory provider explicitly. See the [Memoria repository](https://github.com/platformatic/memoria) for the API and setup examples.

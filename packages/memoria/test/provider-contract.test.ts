@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { test, type TestContext } from 'node:test'
 import { setImmediate } from 'node:timers/promises'
 import { MessageChannel } from 'node:worker_threads'
-import { Cache, Provider, type CacheEvent } from '../src/index.ts'
+import { Cache, Provider, createProvider, type CacheEvent } from '../src/index.ts'
 
 class TestProvider extends Provider {
   override closeResources (): Promise<void> {
@@ -31,6 +31,21 @@ test('a local cache is ready at construction', async (t): Promise<void> => {
   const { cache } = local(t)
   assert.equal(cache.status, 'ready')
   assert.equal(await cache.get('a'), undefined)
+})
+
+test('createProvider returns a ready provider with the requested options', async (t): Promise<void> => {
+  const provider = createProvider<number>({ maxEntries: 1 })
+  const cache = new Cache({ provider })
+  t.after(async (): Promise<void> => {
+    await cache.close()
+    await provider.close()
+  })
+
+  assert.ok(provider instanceof Provider)
+  assert.equal(provider.status, 'ready')
+  await cache.set('first', 1)
+  assert.equal((await cache.get('first'))?.value, 1)
+  await assert.rejects(cache.set('second', 2), { code: 'MEMORIA_FULL' })
 })
 
 test('a remote cache rejects requests before connecting', async (t): Promise<void> => {

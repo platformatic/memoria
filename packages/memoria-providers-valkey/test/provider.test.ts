@@ -5,7 +5,7 @@ import { setTimeout } from 'node:timers/promises'
 import { serialize } from 'node:v8'
 import { Redis, type Cluster } from 'iovalkey'
 import { Cache } from '@platformatic/memoria'
-import { ValkeyProvider, type ValkeyProviderOptions } from '../src/index.ts'
+import { ValkeyProvider, createValkeyProvider, type ValkeyProviderOptions } from '../src/index.ts'
 import type { ValkeyEvent } from '../src/protocol.ts'
 
 const endpoint = process.env.MEMORIA_TEST_SERVER ?? 'redis://127.0.0.1:6379'
@@ -65,6 +65,21 @@ describe('Valkey/Redis integration', { timeout: 20000 }, () => {
     await provider.connect()
     return provider
   }
+
+  test('createValkeyProvider returns a connected provider', async (t): Promise<void> => {
+    const provider = await createValkeyProvider<number>({ prefix: `${prefix}:factory`, connection })
+    const cache = new Cache({ provider })
+    t.after(async (): Promise<void> => {
+      await cache.close()
+      await provider.close()
+    })
+
+    assert.ok(provider instanceof ValkeyProvider)
+    assert.equal(provider.status, 'ready')
+    await cache.set('ready', 42)
+    assert.equal((await cache.get('ready'))?.value, 42)
+    await cache.delete('ready')
+  })
 
   test('deletion and validity changes do not create missing entries', async t => {
     const provider = await openProvider(t)

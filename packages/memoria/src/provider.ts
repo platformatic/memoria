@@ -589,3 +589,7 @@ export class Provider<T = unknown> {
     this.#requests.delete(promise)
   }
 }
+
+export function createProvider<T = unknown> (options?: ProviderOptions): Provider<T> {
+  return new Provider<T>(options)
+}

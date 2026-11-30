@@ -79,7 +79,7 @@ await cache.set("a", value);
 **Across threads**, one thread hosts the Provider and exposes it with a `Server`:
 
 ```ts
-const provider = new Provider({ ttl: 60_000 });
+const provider = createProvider({ ttl: 60_000 });
 await provider.initialize();
 
 const server = new Server({ provider, name: "responses" });
@@ -128,8 +128,7 @@ The price is the one in the table: a round trip per operation, and a cache that 
 An in-memory Provider alone covers one process. To share a cache between processes or hosts, use a `ValkeyProvider`:
 
 ```ts
-const provider = new ValkeyProvider({ prefix: 'responses' })
-await provider.connect()
+const provider = await createValkeyProvider({ prefix: 'responses' })
 const cache = new Cache({ provider })
 ```
 
@@ -571,7 +570,7 @@ All three classes are started with `initialize()` and stopped with `close()`. On
 
 **Provider**
 
-- The in-memory provider is ready after construction. A `ValkeyProvider` becomes ready after `connect()`.
+- `createProvider()` returns an in-memory provider immediately. `createValkeyProvider()` waits for the Valkey connection and subscriptions.
 - `close()` stops accepting requests and waits for accepted ones. The Valkey provider then closes its connections.
 - A Provider does not keep its thread alive.
 
@@ -797,8 +796,7 @@ After draining pending operations, `close()` attempts every owned cleanup step, 
 `ValkeyProvider` keeps a cache in Valkey. See [Backend providers](#backend-providers) for how it differs from the in-memory provider.
 
 ```ts
-const provider = new ValkeyProvider({ prefix: 'responses' })
-await provider.connect()
+const provider = await createValkeyProvider({ prefix: 'responses' })
 ```
 
 | Option              | Meaning                                                                                     |

@@ -3,6 +3,11 @@
   "version": "0.1.0",
   "type": "module",
   "description": "A dependency-aware cache for Node.js and worker threads",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/platformatic/memoria.git",
+    "directory": "packages/memoria"
+  },
   "files": [
     "dist"
   ],
@@ -18,8 +23,8 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "node --test --test-reporter=cleaner-spec-reporter 'test/**/*.test.ts'",
-    "test:coverage": "c8 -c ../../c8.config.json node --test --test-reporter=cleaner-spec-reporter 'test/**/*.test.ts'"
+    "test": "node --test --test-reporter=cleaner-spec-reporter \"test/**/*.test.ts\"",
+    "test:coverage": "c8 -c ../../c8.config.json node --test --test-reporter=cleaner-spec-reporter \"test/**/*.test.ts\""
   },
   "dependencies": {
     "mnemonist": "^0.40.8"
