@@ -124,6 +124,14 @@ jobs:
         run: pnpm run build
       - name: Start Valkey
         run: docker compose up -d --wait
+      - name: Wait for Valkey cluster from the runner
+        run: |
+          timeout 15s bash -c '
+            until docker run --rm --network host --entrypoint valkey-cli \
+              valkey/valkey:9-alpine --cluster check 127.0.0.1:7001; do
+              sleep 1
+            done
+          '
       - name: Run memoria-providers-valkey package test suite
         run: pnpm --filter @platformatic/memoria-providers-valkey run test:coverage
       - name: Stop Valkey
