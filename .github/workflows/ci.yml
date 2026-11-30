@@ -127,13 +127,33 @@ jobs:
       - name: Wait for Valkey cluster from the runner
         run: |
           timeout 15s bash -c '
-            until docker run --rm --network host --entrypoint valkey-cli \
-              valkey/valkey:9-alpine --cluster check 127.0.0.1:7001; do
+            until docker run --rm --network host --entrypoint sh \
+              valkey/valkey:9-alpine -ec "
+                for port in 7001 7002 7003; do
+                  valkey-cli -h 127.0.0.1 -p \$port cluster info |
+                    tr -d \"\\r\" | grep -qx cluster_state:ok || exit 1
+                done
+                valkey-cli --cluster check 127.0.0.1:7001
+              "; do
               sleep 1
             done
           '
       - name: Run memoria-providers-valkey package test suite
         run: pnpm --filter @platformatic/memoria-providers-valkey run test:coverage
+      - name: Collect Valkey failure diagnostics
+        if: ${{ failure() }}
+        run: |
+          docker compose ps -a
+          for port in 7001 7002 7003; do
+            echo "::group::Valkey primary $port"
+            docker run --rm --network host --entrypoint sh \
+              valkey/valkey:9-alpine -c "
+                valkey-cli -h 127.0.0.1 -p $port cluster info
+                valkey-cli -h 127.0.0.1 -p $port cluster nodes
+              " || true
+            echo "::endgroup::"
+          done
+          docker compose logs --no-color --timestamps
       - name: Stop Valkey
         if: ${{ always() }}
         run: docker compose down
