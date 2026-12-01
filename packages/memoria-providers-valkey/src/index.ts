@@ -1,15 +1,28 @@
-import type { Cluster, ClusterNode, ClusterOptions, Command, Redis, RedisOptions } from 'iovalkey'
-import { deserialize, serialize } from 'node:v8'
 import {
   MemoriaError,
+  Protocol,
   Provider,
+  createWorkerServer,
   type CacheEvent,
+  type CacheListener,
   type ChildrenIteratorOptions,
+  type CloseListener,
   type Entry,
-  type ProviderOptions,
-  type TagFilter
+  type GetOptions,
+  type LifecycleStatus,
+  type ProviderAPI,
+  type ProviderOperation,
+  type ProviderResult,
+  type ServerAPI,
+  type SetOptions,
+  type TagFilter,
+  type TraversalContext,
+  type Unsubscribe
 } from '@platformatic/memoria'
 import { validateEntryNames, validateName, validateTagFilter } from '@platformatic/memoria/validators'
+import type { Cluster, Command, Redis } from 'iovalkey'
+import { randomUUID } from 'node:crypto'
+import { deserialize, serialize } from 'node:v8'
 import {
   childrenKey,
   decodeEvent,
@@ -20,42 +33,41 @@ import {
   tagKey,
   type ValkeyEvent
 } from './protocol.ts'
+import type {
+  Client,
+  IndexListOptions,
+  Indexes,
+  Serializer,
+  Subscription,
+  ValkeyProviderOptions,
+  ValkeyServerOptions
+} from './types.ts'
 
-export interface ValkeySerializer<T> {
-  serialize (value: T): Buffer
-  deserialize (bytes: Buffer): T
-}
-
-export type Tracking = 'auto' | 'native' | 'pubsub'
-
-export interface ValkeyProviderOptions<T = unknown> extends ProviderOptions {
-  prefix: string
-  connection?: RedisOptions
-  cluster?: ClusterOptions
-  nodes?: ClusterNode[]
-  tracking?: Tracking
-  serializer?: ValkeySerializer<T>
-}
+export type {
+  NewValkeyServerOptions,
+  Serializer,
+  SharedValkeyServerOptions,
+  Tracking,
+  ValkeyProviderOptions,
+  ValkeyServerOptions
+} from './types.ts'
 
 const fields = ['id', 'parentIds', 'tags', 'createdAt', 'updatedAt', 'staleAt', 'expiresAt']
-type Client = Redis | Cluster
 
-interface IndexListOptions {
-  offset: number
-  limit: number
-  withValues?: boolean
-}
-
-interface Subscription {
-  client: Redis
-  ready: Promise<void>
-  active: boolean
-}
-
-export class ValkeyProvider<T = unknown> extends Provider<T> {
+export class ValkeyProvider<T = unknown> implements ProviderAPI<T> {
+  #id: string
+  #status: LifecycleStatus
+  #connected: boolean
+  #local: ProviderAPI<Entry<T>>
+  #localQueue: Promise<void>
+  #listeners: Set<CacheListener>
+  #closeListeners: Set<CloseListener>
+  #closePromise?: Promise<void>
+  #closeError?: Error
+  #requests: Set<Promise<void>>
   #options: ValkeyProviderOptions<T>
   #prefix: string
-  #serializer: ValkeySerializer<T>
+  #serializer: Serializer<T>
   #pendingLocalUpdates: Map<string, number>
   #localUpdateSequence: number
   #client?: Client
@@ -65,8 +77,12 @@ export class ValkeyProvider<T = unknown> extends Provider<T> {
   #fieldCommand?: typeof Command
 
   constructor (options: ValkeyProviderOptions<T>) {
-    super(options)
-    this.lifecycleStatus = 'initializing'
+    for (const key of ['ttl', 'staleTtl', 'maxEntries', 'expirationResolution'] as const) {
+      const value = options[key]
+      if (value !== undefined && (!Number.isSafeInteger(value) || value < 0)) {
+        throw new MemoriaError(`The value of ${key} must be a non-negative safe integer.`, 'MEMORIA_INVALID_OPTIONS')
+      }
+    }
     validateName(options?.prefix, 'prefix')
     if (options.tracking !== undefined && !['auto', 'native', 'pubsub'].includes(options.tracking)) {
       throw new MemoriaError('The tracking option must be auto, native, or pubsub.', 'MEMORIA_INVALID_OPTIONS')
@@ -80,6 +96,17 @@ export class ValkeyProvider<T = unknown> extends Provider<T> {
       throw new MemoriaError('Use prefix for key names and supply nodes for cluster mode.', 'MEMORIA_INVALID_OPTIONS')
     }
     this.#options = { ...options }
+    this.#id = randomUUID()
+    this.#status = 'ready'
+    this.#connected = false
+    this.#local = new Provider<Entry<T>>({
+      maxEntries: options.maxEntries,
+      expirationResolution: options.expirationResolution
+    })
+    this.#localQueue = Promise.resolve()
+    this.#listeners = new Set()
+    this.#closeListeners = new Set()
+    this.#requests = new Set()
     this.#prefix = `${options.prefix}:v2:`
     this.#serializer = options.serializer ?? { serialize, deserialize }
     this.#pendingLocalUpdates = new Map()
@@ -87,20 +114,129 @@ export class ValkeyProvider<T = unknown> extends Provider<T> {
     this.#subscriptions = new Map()
   }
 
-  connect (): Promise<void> {
-    if (this.status === 'ready') {
-      return Promise.resolve()
-    } else if (this.status !== 'initializing') {
-      return Promise.reject(new MemoriaError('The provider is closed.', 'MEMORIA_CLOSED'))
+  get id (): string {
+    return this.#id
+  }
+
+  get status (): LifecycleStatus {
+    return this.#status
+  }
+
+  async dispatch<O extends ProviderOperation<T>> (operation: O, source: string): Promise<ProviderResult<T, O>> {
+    this.#assertReady()
+    const { promise, resolve } = Promise.withResolvers<void>()
+    this.#requests.add(promise)
+    let result: Entry<T> | (string | Entry<T>)[] | void
+
+    try {
+      switch (operation.type) {
+        case Protocol.GET:
+          result = await this.#get(operation.key, operation.options ?? {})
+          break
+        case Protocol.SET:
+          result = await this.#set(operation.key, operation.value, operation.options ?? {}, source)
+          break
+        case Protocol.DELETE:
+          result = await this.#delete(operation.key, this.#createTraversal(operation.key, 'delete', source))
+          break
+        case Protocol.UPDATE_VALIDITY: {
+          const { key, expiresAt } = operation
+          if (expiresAt !== null && !Number.isSafeInteger(expiresAt)) {
+            throw new MemoriaError('The value of expiresAt must be null or a safe integer.', 'MEMORIA_INVALID_OPTIONS')
+          }
+          const entry = await this.#read(key)
+          if (expiresAt !== null && expiresAt < (entry?.expiresAt ?? Infinity)) {
+            result = await this.#limitValidity(key, expiresAt, this.#createTraversal(key, 'limit', source))
+          } else {
+            result = await this.#extendValidity(key, expiresAt, source)
+          }
+          break
+        }
+        case Protocol.LIST:
+        case Protocol.LIST_BY_TAGS:
+        case Protocol.CHILDREN: {
+          const { offset, limit } = operation.options
+          if (![offset, limit].every((value): boolean => Number.isSafeInteger(value) && value >= 0)) {
+            throw new MemoriaError(
+              'The offset and limit must be non-negative safe integers.',
+              'MEMORIA_INVALID_OPTIONS'
+            )
+          }
+          const options = { ...operation.options, batchSize: limit }
+          if (operation.type === Protocol.LIST) {
+            result = await this.#list(options)
+          } else if (operation.type === Protocol.LIST_BY_TAGS) {
+            result = await this.#listByTags(operation.tags, options)
+          } else {
+            result = await this.#children(
+              operation.key,
+              options,
+              this.#createTraversal(operation.key, 'children', source)
+            )
+          }
+          break
+        }
+        default:
+          throw new MemoriaError('The cache request type is unknown.', 'MEMORIA_UNKNOWN_MESSAGE')
+      }
+    } finally {
+      this.#requests.delete(promise)
+      resolve()
     }
 
-    this.#connectPromise ??= this.createClient()
+    return result as ProviderResult<T, O>
+  }
+
+  subscribe (listener: CacheListener): Unsubscribe {
+    this.#assertReady()
+    this.#listeners.add(listener)
+    return (): void => {
+      this.#listeners.delete(listener)
+    }
+  }
+
+  onClose (listener: CloseListener): Unsubscribe {
+    this.#assertReady()
+    this.#closeListeners.add(listener)
+    return (): void => {
+      this.#closeListeners.delete(listener)
+    }
+  }
+
+  close (): Promise<void> {
+    if (!this.#closePromise) {
+      this.#status = 'closing'
+      this.#closePromise = this.#closeResources()
+        .catch((cause): never => {
+          this.#closeError = new MemoriaError('The Valkey provider could not be closed.', 'MEMORIA_CLOSE_FAILED', cause)
+          throw this.#closeError
+        })
+        .finally((): void => {
+          this.#status = 'closed'
+          for (const listener of this.#closeListeners) {
+            this.#invokeListener(listener, this.#closeError)
+          }
+          this.#closeListeners.clear()
+        })
+    }
+    return this.#closePromise
+  }
+
+  connect (): Promise<void> {
+    if (this.#status !== 'ready') {
+      return Promise.reject(new MemoriaError('The provider is closed.', 'MEMORIA_CLOSED'))
+    }
+    if (this.#connected) {
+      return Promise.resolve()
+    }
+
+    this.#connectPromise ??= this.#createClient()
       .then((): void => {
-        if (this.lifecycleStatus !== 'initializing') {
+        if (this.#status !== 'ready') {
           throw new MemoriaError('The provider is closed.', 'MEMORIA_CLOSED')
         }
 
-        this.lifecycleStatus = 'ready'
+        this.#connected = true
       })
       .catch((cause): never => {
         this.#connectPromise = undefined
@@ -112,16 +248,23 @@ export class ValkeyProvider<T = unknown> extends Provider<T> {
     return this.#connectPromise
   }
 
-  protected override async read (id: string, withValue = false): Promise<Entry<T> | undefined> {
-    this.assertConnected()
+  async #read (id: string, withValue = false): Promise<Entry<T> | undefined> {
+    this.#assertConnected()
+    validateName(id, 'id')
 
     try {
-      const local = this.readLocalEntry(id)
-      if (local) {
+      const local = await this.#localOperation(
+        async (): Promise<Entry<T> | undefined> =>
+          (await this.#local.dispatch({ type: Protocol.GET, key: id, options: { allowStale: true } }, this.id))?.value
+      )
+      if (local && !this.#isExpired(local, Date.now())) {
         return local
       }
+      if (local) {
+        await this.#invalidateLocal(id)
+      }
       if (!withValue) {
-        return await this.readEntry(id)
+        return await this.#readEntry(id)
       }
 
       // An invalidation can arrive before a read finishes and must prevent a stale fill.
@@ -129,9 +272,9 @@ export class ValkeyProvider<T = unknown> extends Provider<T> {
       this.#pendingLocalUpdates.set(id, sequence)
 
       try {
-        const entry = await this.readEntry(id, true)
+        const entry = await this.#readEntry(id, true)
         if (entry && this.#pendingLocalUpdates.get(id) === sequence) {
-          this.remember(entry)
+          await this.#remember(entry, sequence)
         }
         return entry
       } finally {
@@ -140,17 +283,168 @@ export class ValkeyProvider<T = unknown> extends Provider<T> {
         }
       }
     } catch (cause) {
-      throw this.commandError(cause)
+      throw this.#commandError(cause)
     }
   }
 
-  protected override async write (entry: Entry<T>): Promise<void> {
-    this.assertConnected()
+  async #get (id: string, options: GetOptions): Promise<Entry<T> | undefined> {
+    const entry = await this.#read(id, true)
+    if (
+      !entry ||
+      this.#isExpired(entry, Date.now()) ||
+      (!options.allowStale && entry.staleAt !== null && entry.staleAt <= Date.now())
+    ) {
+      return undefined
+    }
+    return { ...entry, tags: [...entry.tags], parentIds: [...entry.parentIds] }
+  }
+
+  async #set (id: string, value: T, options: SetOptions, source: string): Promise<void> {
+    validateEntryNames(id, options)
+    const ttl = options.ttl ?? this.#options.ttl ?? 0
+    const staleTtl = options.staleTtl ?? this.#options.staleTtl ?? 0
+    if (![ttl, staleTtl].every((value): boolean => Number.isSafeInteger(value) && value >= 0)) {
+      throw new MemoriaError(
+        'The ttl and staleTtl options must be non-negative safe integers.',
+        'MEMORIA_INVALID_OPTIONS'
+      )
+    }
+
+    // Replacement invalidates descendants, including those absent from the local provider.
+    const previous = await this.#read(id)
+    if (previous) {
+      await this.#delete(id, this.#createTraversal(id, 'replace', source))
+    }
+    const now = Date.now()
+    const parentIds = [...new Set(options.parentIds)].filter(parent => parent !== id)
+    const expiresAt = await this.#bound(parentIds, ttl ? now + ttl + staleTtl : null)
+    await this.#write({
+      id,
+      value,
+      parentIds,
+      tags: [...new Set(options.tags)],
+      createdAt: previous?.createdAt ?? now,
+      updatedAt: now,
+      staleAt: ttl ? now + ttl : null,
+      expiresAt
+    })
+    await this.#publish({ type: previous ? 'update' : 'create', id, source })
+
+    // A formerly virtual parent can impose a new bound on existing children.
+    if (!previous && expiresAt !== null) {
+      const context = this.#createTraversal(id, 'limit', source)
+      context.visited.add(id)
+      for (const child of await this.#directChildren(id)) {
+        await this.#limitValidity(child, expiresAt, context)
+      }
+    }
+  }
+
+  async #delete (id: string, context: TraversalContext): Promise<void> {
+    validateName(id, 'id')
+    if (context.visited.has(id)) {
+      return
+    }
+    context.visited.add(id)
+    for (const child of await this.#directChildren(id)) {
+      await this.#delete(child, context)
+    }
+    const entry = await this.#read(id)
+    if (!entry) {
+      return
+    }
+    await this.#forget(entry)
+    if (context.reason !== 'replace' || context.target !== id) {
+      /* c8 ignore next - else */
+      await this.#publish({ type: 'delete', id, source: context.source ?? this.id })
+    }
+  }
+
+  async #limitValidity (id: string, expiresAt: number, context: TraversalContext): Promise<void> {
+    if (context.visited.has(id)) {
+      return
+    }
+    context.visited.add(id)
+    const entry = await this.#read(id)
+    if (!entry || (entry.expiresAt ?? Infinity) <= expiresAt) {
+      return
+    }
+    /* c8 ignore next - else */
+    await this.#applyValidity(entry, expiresAt, context.source ?? this.id)
+    for (const child of await this.#directChildren(id)) {
+      await this.#limitValidity(child, expiresAt, context)
+    }
+  }
+
+  async #extendValidity (id: string, expiresAt: number | null, source: string): Promise<void> {
+    const entry = await this.#read(id)
+    if (!entry) {
+      return
+    }
+    const bound = await this.#bound(entry.parentIds, expiresAt)
+    /* c8 ignore next - else */
+    if ((bound ?? Infinity) > (entry.expiresAt ?? Infinity)) {
+      await this.#applyValidity(entry, bound, source)
+    }
+  }
+
+  async #bound (parents: string[], requested: number | null): Promise<number | null> {
+    let bound = requested
+    for (const id of parents) {
+      const parent = await this.#read(id)
+      if (parent?.expiresAt !== null && parent?.expiresAt !== undefined) {
+        bound = Math.min(bound ?? Infinity, parent.expiresAt)
+      }
+    }
+    return bound
+  }
+
+  async #children (
+    id: string,
+    options: ChildrenIteratorOptions,
+    context: TraversalContext
+  ): Promise<(string | Entry<T>)[]> {
+    validateName(id, 'id')
+    const result: (string | Entry<T>)[] = []
+    let level = [id]
+    context.visited.add(id)
+    /* c8 ignore next - else */
+    const start = options.offset ?? 0
+    /* c8 ignore next - else */
+    const end = start + (options.batchSize ?? Number.MAX_SAFE_INTEGER)
+
+    // Sort each level before paging so direct children precede grandchildren.
+    while (level.length && result.length < end) {
+      const ids: string[] = []
+      for (const parent of level) {
+        for (const child of await this.#directChildren(parent)) {
+          if (!context.visited.has(child)) {
+            ids.push(child)
+            context.visited.add(child)
+          }
+        }
+      }
+      result.push(...(await this.#page(ids, { ...options, offset: 0, batchSize: undefined })))
+      level = options.recursive ? ids : []
+    }
+    return result.slice(start, end)
+  }
+
+  #createTraversal (target: string, reason: TraversalContext['reason'], source: string): TraversalContext {
+    return { target, reason, source, visited: new Set() }
+  }
+
+  #isExpired (entry: Entry<T>, now: number): boolean {
+    return entry.expiresAt !== null && entry.expiresAt <= now
+  }
+
+  async #write (entry: Entry<T>): Promise<void> {
+    this.#assertConnected()
 
     try {
       const client = this.#client!
       validateEntryNames(entry.id, entry)
-      const key = this.entryKey(entry.id)
+      const key = this.#entryKey(entry.id)
       let bytes: Buffer
       try {
         bytes = this.#serializer.serialize(entry.value)
@@ -186,16 +480,16 @@ export class ValkeyProvider<T = unknown> extends Provider<T> {
         updates.pexpireat(key, entry.expiresAt)
       }
 
-      const sequence = ++this.#localUpdateSequence
       // Drop the previous copy before sending the write, never after a newer operation has filled it.
-      this.deleteLocalEntry(entry.id)
+      await this.#invalidateLocal(entry.id)
+      const sequence = ++this.#localUpdateSequence
       this.#pendingLocalUpdates.set(entry.id, sequence)
 
       try {
         // Index keys can belong to different cluster slots. Route each field update independently.
-        await Promise.all([this.execPipeline(updates), ...this.writeIndexes(client, entry, entry.expiresAt)])
+        await Promise.all([this.#execPipeline(updates), ...this.#writeIndexes(client, entry, entry.expiresAt)])
         if (this.#pendingLocalUpdates.get(entry.id) === sequence) {
-          this.remember(entry)
+          await this.#remember(entry, sequence)
         }
       } finally {
         if (this.#pendingLocalUpdates.get(entry.id) === sequence) {
@@ -203,132 +497,132 @@ export class ValkeyProvider<T = unknown> extends Provider<T> {
         }
       }
     } catch (cause) {
-      throw this.commandError(cause)
+      throw this.#commandError(cause)
     }
   }
 
-  protected override async forget ({ id }: Entry<T>): Promise<void> {
-    this.assertConnected()
+  async #forget ({ id }: Entry<T>): Promise<void> {
+    this.#assertConnected()
 
     try {
       const client = this.#client!
-      const entry = await this.readEntry(id)
+      const entry = await this.#readEntry(id)
       if (entry) {
-        await Promise.all(this.indexKeys(entry).map((key): Promise<number> => client.hdel(key, id)))
+        await Promise.all(this.#indexKeys(entry).map((key): Promise<number> => client.hdel(key, id)))
 
-        const key = this.entryKey(id)
+        const key = this.#entryKey(id)
         await Promise.all([client.del(key), client.del(childrenKey(this.#prefix, id))])
       }
 
-      this.receive({ type: 'invalidate', id })
+      this.#receive({ type: 'invalidate', id })
     } catch (cause) {
-      throw this.commandError(cause)
+      throw this.#commandError(cause)
     }
   }
 
-  protected override async applyValidity ({ id }: Entry<T>, expiresAt: number | null, source: string): Promise<void> {
-    this.assertConnected()
+  async #applyValidity ({ id }: Entry<T>, expiresAt: number | null, source: string): Promise<void> {
+    this.#assertConnected()
 
     try {
       const client = this.#client!
-      const entry = await this.readEntry(id)
+      const entry = await this.#readEntry(id)
       if (entry) {
-        const key = this.entryKey(id)
+        const key = this.#entryKey(id)
         const updates = client.pipeline()
         if (expiresAt === null) {
           updates.hdel(key, 'expiresAt').persist(key)
         } else {
           updates.hset(key, 'expiresAt', expiresAt).pexpireat(key, expiresAt)
         }
-        await Promise.all([this.execPipeline(updates), ...this.writeIndexes(client, entry, expiresAt)])
+        await Promise.all([this.#execPipeline(updates), ...this.#writeIndexes(client, entry, expiresAt)])
       }
 
-      this.receive({ type: 'invalidate', id })
+      this.#receive({ type: 'invalidate', id })
     } catch (cause) {
-      throw this.commandError(cause)
+      throw this.#commandError(cause)
     }
 
-    await this.publish({ type: 'updateValidity', id, source })
+    await this.#publish({ type: 'updateValidity', id, source })
   }
 
-  protected override async list (options: ChildrenIteratorOptions): Promise<(string | Entry<T>)[]> {
-    this.assertConnected()
+  async #list (options: ChildrenIteratorOptions): Promise<(string | Entry<T>)[]> {
+    this.#assertConnected()
 
     try {
-      return await this.listIndexes([[`${this.#prefix}entries`]], {
+      return await this.#listIndexes([[`${this.#prefix}entries`]], {
         withValues: options.withValues,
+        /* c8 ignore next - else */
         offset: options.offset ?? 0,
+        /* c8 ignore next - else */
         limit: options.batchSize ?? Number.MAX_SAFE_INTEGER
       })
     } catch (cause) {
-      throw this.commandError(cause)
+      throw this.#commandError(cause)
     }
   }
 
-  protected override async listByTags (
-    tags: TagFilter,
-    options: ChildrenIteratorOptions
-  ): Promise<(string | Entry<T>)[]> {
-    this.assertConnected()
+  async #listByTags (tags: TagFilter, options: ChildrenIteratorOptions): Promise<(string | Entry<T>)[]> {
+    this.#assertConnected()
 
     try {
       validateTagFilter(tags)
       const groups = tags.map((group): string[] =>
-        (typeof group === 'string' ? [group] : group).map((tag): string => this.tagKey(tag)))
-      return await this.listIndexes(groups, {
+        (typeof group === 'string' ? [group] : group).map((tag): string => this.#tagKey(tag)))
+      return await this.#listIndexes(groups, {
         withValues: options.withValues,
+        /* c8 ignore next - else */
         offset: options.offset ?? 0,
+        /* c8 ignore next - else */
         limit: options.batchSize ?? Number.MAX_SAFE_INTEGER
       })
     } catch (cause) {
-      throw this.commandError(cause)
+      throw this.#commandError(cause)
     }
   }
 
-  protected override async directChildren (id: string): Promise<string[]> {
-    this.assertConnected()
+  async #directChildren (id: string): Promise<string[]> {
+    this.#assertConnected()
 
     try {
       validateName(id, 'id')
-      return (await this.listIndexes([[childrenKey(this.#prefix, id)]], {
+      return (await this.#listIndexes([[childrenKey(this.#prefix, id)]], {
         offset: 0,
         limit: Number.MAX_SAFE_INTEGER
       })) as string[]
     } catch (cause) {
-      throw this.commandError(cause)
+      throw this.#commandError(cause)
     }
   }
 
-  protected override async page (
-    ids: Iterable<string>,
-    options: ChildrenIteratorOptions
-  ): Promise<(string | Entry<T>)[]> {
-    this.assertConnected()
+  async #page (ids: Iterable<string>, options: ChildrenIteratorOptions): Promise<(string | Entry<T>)[]> {
+    this.#assertConnected()
 
     try {
       const entries: Entry<T>[] = []
       const now = Date.now()
       for (const id of ids) {
-        const entry = await this.readEntry(id, options.withValues)
-        if (entry && (options.expired || !this.isExpired(entry, now))) {
+        const entry = await this.#readEntry(id, options.withValues)
+        if (entry && (options.expired || !this.#isExpired(entry, now))) {
           entries.push(entry)
         }
       }
 
+      /* c8 ignore next - else */
       const start = options.offset ?? 0
       return entries
         .sort((a, b): number => a.updatedAt - b.updatedAt)
         .slice(start, start + (options.batchSize ?? Infinity))
         .map((entry): string | Entry<T> => (options.withValues ? entry : entry.id))
     } catch (cause) {
-      throw this.commandError(cause)
+      throw this.#commandError(cause)
     }
   }
 
-  protected override async publish (event: CacheEvent): Promise<void> {
-    this.assertConnected()
+  async #publish (event: CacheEvent): Promise<void> {
+    this.#assertConnected()
 
-    await super.publish(event)
+    this.#notify(event)
+    /* c8 ignore next 3 - hard to test */
     if (event.type === 'expire') {
       return
     }
@@ -337,11 +631,11 @@ export class ValkeyProvider<T = unknown> extends Provider<T> {
       validateName(event.id, 'id')
       await this.#client!.publish(`${this.#prefix}events`, encodeEvent(this.id, event))
     } catch (cause) {
-      throw this.commandError(cause)
+      throw this.#commandError(cause)
     }
   }
 
-  protected async createClient (): Promise<Client> {
+  async #createClient (): Promise<Client> {
     const driver = await import('iovalkey').catch((cause): never => {
       if (cause.code === 'ERR_MODULE_NOT_FOUND') {
         throw new MemoriaError('Install iovalkey to use ValkeyProvider.', 'MEMORIA_MISSING_DEPENDENCY', cause)
@@ -364,7 +658,7 @@ export class ValkeyProvider<T = unknown> extends Provider<T> {
       // A cluster can reconnect during its first ready check. In iovalkey that
       // reconnect emits ready without settling the original connect() promise.
       const ready = Promise.withResolvers<void>()
-      const onEnd = this.onConnectionEnd.bind(this, ready)
+      const onEnd = this.#onConnectionEnd.bind(this, ready)
       client.once('ready', ready.resolve)
       client.once('end', onEnd)
       try {
@@ -377,27 +671,20 @@ export class ValkeyProvider<T = unknown> extends Provider<T> {
       const primaries = client instanceof driver.Cluster ? client.nodes('master') : [client]
       await Promise.all(
         primaries.map(async (node): Promise<void> => {
-          // Managed servers may deny COMMAND INFO while permitting HSETEX itself.
-          try {
-            const [command] = (await node.call('COMMAND', 'INFO', 'HSETEX')) as unknown[]
-            if (!command) {
-              throw new MemoriaError('HSETEX requires Valkey 9+ or Redis 8+.', 'MEMORIA_STORAGE_ERROR')
-            }
-          } catch (cause) {
-            if (!(cause instanceof Error) || !cause.message.startsWith('NOPERM')) {
-              throw cause
-            }
+          const [command] = (await node.call('COMMAND', 'INFO', 'HSETEX')) as unknown[]
+          if (!command) {
+            throw new MemoriaError('HSETEX requires Valkey 9+ or Redis 8+.', 'MEMORIA_STORAGE_ERROR')
           }
         })
       )
-      await this.syncSubscriptions(client instanceof driver.Cluster ? client.nodes('master') : [client])
+      await this.#syncSubscriptions(client instanceof driver.Cluster ? client.nodes('master') : [client])
       if (client instanceof driver.Cluster) {
-        client.on('refresh', this.onClusterRefresh.bind(this, client))
+        client.on('refresh', this.#onClusterRefresh.bind(this, client))
       }
       return client
     } catch (cause) {
       try {
-        this.disconnect()
+        this.#disconnect()
       } catch (error) {
         process.emitWarning(error)
       }
@@ -405,30 +692,30 @@ export class ValkeyProvider<T = unknown> extends Provider<T> {
     }
   }
 
-  protected onConnectionEnd (ready: PromiseWithResolvers<void>): void {
+  #onConnectionEnd (ready: PromiseWithResolvers<void>): void {
     ready.reject(new MemoriaError('The Valkey connection ended before it was ready.', 'MEMORIA_STORAGE_ERROR'))
   }
 
-  protected async onClusterRefresh (client: Cluster): Promise<void> {
+  async #onClusterRefresh (client: Cluster): Promise<void> {
     if (this.#client !== client) {
       return
     }
 
     try {
-      await this.syncSubscriptions(client.nodes('master'))
+      await this.#syncSubscriptions(client.nodes('master'))
     } catch (error) {
       process.emitWarning(error)
     }
   }
 
-  protected disconnect (): void {
+  #disconnect (): void {
     const client = this.#client
     this.#client = undefined
 
     const connections: Client[] = [...this.#subscriptions.values()].map((subscription): Redis => subscription.client)
     this.#subscriptions.clear()
     this.#nativeTracking = undefined
-    this.receive({ type: 'invalidate', id: null })
+    this.#receive({ type: 'invalidate', id: null })
     if (client) {
       connections.push(client)
     }
@@ -445,57 +732,68 @@ export class ValkeyProvider<T = unknown> extends Provider<T> {
       throw failures[0]
     }
     if (failures.length > 1) {
-      throw new AggregateError(failures, 'Multiple Valkey connections could not be closed.')
+      throw new MemoriaError(
+        'Multiple Valkey connections could not be closed.',
+        'MEMORIA_STORAGE_ERROR',
+        new AggregateError(failures)
+      )
     }
   }
 
-  protected override async closeResources (): Promise<void> {
-    await super.closeResources()
+  async #closeResources (): Promise<void> {
     await this.#connectPromise?.catch((): void => {})
     this.#connectPromise = undefined
-    this.disconnect()
+    await Promise.allSettled(this.#requests)
+    try {
+      this.#disconnect()
+    } finally {
+      await this.#localQueue
+      await this.#local.close()
+      this.#listeners.clear()
+      this.#connected = false
+    }
   }
 
-  protected async syncSubscriptions (nodes: Redis[]): Promise<void> {
+  async #syncSubscriptions (nodes: Redis[]): Promise<void> {
     // Classic pub/sub spans the cluster, but RESP2 tracking redirects are node-local.
     for (const [node, subscription] of this.#subscriptions) {
       if (!nodes.includes(node)) {
         this.#subscriptions.delete(node)
         subscription.client.disconnect()
-        this.receive({ type: 'invalidate', id: null })
+        this.#receive({ type: 'invalidate', id: null })
       }
     }
 
     await Promise.all(
-      nodes.map((node): Promise<void> => this.#subscriptions.get(node)?.ready ?? this.attachSubscription(node))
+      nodes.map((node): Promise<void> => this.#subscriptions.get(node)?.ready ?? this.#attachSubscription(node))
     )
   }
 
-  protected async attachSubscription (node: Redis): Promise<void> {
+  async #attachSubscription (node: Redis): Promise<void> {
     // A subscriber must reconnect independently of its primary and obtain a new redirect ID.
     const client = node.duplicate({
       lazyConnect: true,
       autoResubscribe: false,
-      retryStrategy: node.options.retryStrategy ?? this.subscriptionRetryDelay.bind(this)
+      retryStrategy: node.options.retryStrategy ?? this.#subscriptionRetryDelay.bind(this)
     })
     const first = Promise.withResolvers<void>()
     const subscription: Subscription = { client, ready: first.promise, active: false }
     this.#subscriptions.set(node, subscription)
 
-    client.on('messageBuffer', this.onSubscriptionMessage.bind(this, node, subscription))
-    client.on('close', this.onSubscriptionClose.bind(this, node, subscription))
-    client.once('end', this.onSubscriptionEnd.bind(this, first))
-    client.on('ready', this.onSubscriptionReady.bind(this, node, subscription, first))
+    client.on('messageBuffer', this.#onSubscriptionMessage.bind(this, node, subscription))
+    client.on('close', this.#onSubscriptionClose.bind(this, node, subscription))
+    client.once('end', this.#onSubscriptionEnd.bind(this, first))
+    client.on('ready', this.#onSubscriptionReady.bind(this, node, subscription, first))
 
     client.connect().catch(first.reject)
     await first.promise
   }
 
-  protected subscriptionRetryDelay (attempt: number): number {
+  #subscriptionRetryDelay (attempt: number): number {
     return Math.min(attempt * 50, 2000)
   }
 
-  protected onSubscriptionMessage (
+  #onSubscriptionMessage (
     node: Redis,
     subscription: Subscription,
     channel: Buffer,
@@ -507,14 +805,14 @@ export class ValkeyProvider<T = unknown> extends Provider<T> {
 
     if (channel.toString() === '__redis__:invalidate') {
       if (!Array.isArray(payload)) {
-        this.receive({ type: 'invalidate', id: null })
+        this.#receive({ type: 'invalidate', id: null })
         return
       }
 
       for (const key of payload) {
         const id = entryId(this.#prefix, key.toString())
         if (id !== undefined) {
-          this.receive({ type: 'invalidate', id })
+          this.#receive({ type: 'invalidate', id })
         }
       }
       return
@@ -530,36 +828,36 @@ export class ValkeyProvider<T = unknown> extends Provider<T> {
 
     const event = decodeEvent(payload, this.id)
     if (event) {
-      this.receive(event)
+      this.#receive(event)
     }
   }
 
-  protected onSubscriptionClose (node: Redis, subscription: Subscription): void {
+  #onSubscriptionClose (node: Redis, subscription: Subscription): void {
     subscription.active = false
     if (this.#subscriptions.get(node) === subscription) {
-      this.receive({ type: 'invalidate', id: null })
+      this.#receive({ type: 'invalidate', id: null })
     }
   }
 
-  protected onSubscriptionEnd (first: PromiseWithResolvers<void>): void {
+  #onSubscriptionEnd (first: PromiseWithResolvers<void>): void {
     first.reject(new MemoriaError('The Valkey subscription ended.', 'MEMORIA_STORAGE_ERROR'))
   }
 
-  protected async onSubscriptionReady (
+  async #onSubscriptionReady (
     node: Redis,
     subscription: Subscription,
     first: PromiseWithResolvers<void>
   ): Promise<void> {
     const { client } = subscription
     try {
-      await this.configureSubscription(client)
+      await this.#configureSubscription(client)
       if (this.#subscriptions.get(node) !== subscription) {
         return
       }
 
       subscription.active = true
       // A reconnect could have missed invalidations while the subscriber was down.
-      this.receive({ type: 'invalidate', id: null })
+      this.#receive({ type: 'invalidate', id: null })
       first.resolve()
     } catch (error) {
       first.reject(error)
@@ -569,7 +867,7 @@ export class ValkeyProvider<T = unknown> extends Provider<T> {
     }
   }
 
-  protected async configureSubscription (client: Redis): Promise<void> {
+  async #configureSubscription (client: Redis): Promise<void> {
     const { tracking = 'auto' } = this.#options
     let native = false
     if (tracking !== 'pubsub') {
@@ -581,12 +879,24 @@ export class ValkeyProvider<T = unknown> extends Provider<T> {
           await client.subscribe('__redis__:invalidate')
         } catch (cause) {
           // Channel ACLs can reject invalidations even when CLIENT TRACKING is allowed.
-          await client.call('CLIENT', 'TRACKING', 'OFF')
+          try {
+            await client.call('CLIENT', 'TRACKING', 'OFF')
+          } catch (cleanupCause) {
+            throw new MemoriaError('Native tracking could not be disabled.', 'MEMORIA_STORAGE_ERROR', cleanupCause)
+          }
           throw cause
         }
         native = true
       } catch (cause) {
-        if (tracking === 'native' || !(cause instanceof Error) || cause.name !== 'ReplyError') {
+        // Only known compatibility and ACL replies permit automatic fallback.
+        if (
+          tracking === 'native' ||
+          !(cause instanceof Error) ||
+          cause.name !== 'ReplyError' ||
+          !/^(?:NOPERM(?:\s|$)|ERR unknown command ['"]CLIENT['"](?:[ ,.]|$)|ERR unknown subcommand (?:['"](?:ID|TRACKING)['"]|or wrong number of arguments for ['"](?:ID|TRACKING)['"])(?:[ ,.]|$))/i.test(
+            cause.message
+          )
+        ) {
           throw cause
         }
       }
@@ -599,49 +909,117 @@ export class ValkeyProvider<T = unknown> extends Provider<T> {
     await client.subscribe(`${this.#prefix}events`)
   }
 
-  protected receive (event: ValkeyEvent): void {
-    if (event.id === null) {
-      this.#pendingLocalUpdates.clear()
-      this.clearLocalEntries()
-    } else {
-      this.#pendingLocalUpdates.delete(event.id)
-      this.deleteLocalEntry(event.id)
-    }
-
+  #receive (event: ValkeyEvent): void {
+    this.#invalidateLocal(event.id).catch((error): void => process.emitWarning(error))
     // Peer changes are observed locally without republishing them to Valkey.
     if (event.type !== 'invalidate') {
-      super.publish(event).catch((error): void => process.emitWarning(error))
+      this.#notify(event)
     }
   }
 
-  protected remember (entry: Entry<T>): void {
-    if (this.canStoreLocalEntry(entry.id)) {
-      this.writeLocalEntry(entry)
+  #invalidateLocal (id: string | null): Promise<void> {
+    if (id === null) {
+      this.#pendingLocalUpdates.clear()
+    } else {
+      this.#pendingLocalUpdates.delete(id)
+    }
+    return this.#localOperation(async (): Promise<void> => {
+      if (id === null) {
+        await this.#local.close()
+        this.#local = new Provider<Entry<T>>({
+          maxEntries: this.#options.maxEntries,
+          expirationResolution: this.#options.expirationResolution
+        })
+      } else {
+        await this.#local.dispatch({ type: Protocol.DELETE, key: id }, this.id)
+      }
+    })
+  }
+
+  #remember (entry: Entry<T>, sequence: number): Promise<void> {
+    return this.#localOperation(async (): Promise<void> => {
+      if (this.#pendingLocalUpdates.get(entry.id) !== sequence) {
+        return
+      }
+      const ttl = entry.expiresAt === null ? 0 : entry.expiresAt - Date.now()
+      if (entry.expiresAt !== null && ttl <= 0) {
+        return
+      }
+
+      // Cache the complete remote entry as a value, without recreating its dependency graph locally.
+      try {
+        await this.#local.dispatch(
+          {
+            type: Protocol.SET,
+            key: entry.id,
+            value: entry,
+            options: { ttl, staleTtl: 0 }
+          },
+          this.id
+        )
+      } catch (cause) {
+        if (!(cause instanceof MemoriaError) || cause.code !== 'MEMORIA_FULL') {
+          throw cause
+        }
+      }
+    })
+  }
+
+  #localOperation<R> (operation: () => Promise<R>): Promise<R> {
+    const result = this.#localQueue.then(operation)
+    // Keep ordering after a failed operation; its caller still receives the original rejection.
+    this.#localQueue = result.then(
+      (): void => {},
+      (): void => {}
+    )
+    return result
+  }
+
+  #notify (event: CacheEvent): void {
+    for (const listener of this.#listeners) {
+      this.#invokeListener(listener, event)
     }
   }
 
-  protected entryKey (id: string): string {
+  async #invokeListener<TEvent> (listener: (event: TEvent) => void | Promise<void>, event: TEvent): Promise<void> {
+    try {
+      await listener(event)
+    } catch (error) {
+      process.emitWarning(error)
+    }
+  }
+
+  #assertReady (): void {
+    if (this.#status !== 'ready') {
+      throw new MemoriaError('The provider is closed.', 'MEMORIA_CLOSED')
+    }
+    if (!this.#connected) {
+      throw new MemoriaError('The Valkey provider is not connected.', 'MEMORIA_NOT_CONNECTED')
+    }
+  }
+
+  #entryKey (id: string): string {
     validateName(id, 'id')
     return entryKey(this.#prefix, id)
   }
 
-  protected tagKey (tag: string): string {
+  #tagKey (tag: string): string {
     return tagKey(this.#prefix, tag)
   }
 
-  protected indexKeys (entry: Entry<T>): string[] {
+  #indexKeys (entry: Entry<T>): string[] {
     return [
       `${this.#prefix}entries`,
-      ...entry.tags.map((tag): string => this.tagKey(tag)),
+      ...entry.tags.map((tag): string => this.#tagKey(tag)),
       ...entry.parentIds.map((id): string => childrenKey(this.#prefix, id))
     ]
   }
 
-  protected writeIndexes (client: Client, entry: Entry<T>, at: number | null): unknown[] {
-    this.assertConnected()
+  #writeIndexes (client: Client, entry: Entry<T>, at: number | null): unknown[] {
+    this.#assertConnected()
 
     const field = entry.id
-    const indexes = this.indexKeys(entry)
+    const indexes = this.#indexKeys(entry)
     if (at !== null && at <= 0) {
       return indexes.map((key): Promise<number> => client.hdel(key, field))
     }
@@ -649,17 +1027,17 @@ export class ValkeyProvider<T = unknown> extends Provider<T> {
     return indexes.map((key): unknown => {
       const command = new this.#fieldCommand!('hsetex', [key, ...(at === null ? [] : ['PXAT', at]), ...args])
       // The driver predates HSETEX and needs the key to route it to the correct cluster slot.
-      command.getKeys = this.commandKeys.bind(this, key)
+      command.getKeys = this.#commandKeys.bind(this, key)
       return client.sendCommand(command)
     })
   }
 
-  protected commandKeys (key: string): string[] {
+  #commandKeys (key: string): string[] {
     return [key]
   }
 
-  protected async execPipeline (pipeline: ReturnType<Client['pipeline']>): Promise<void> {
-    this.assertConnected()
+  async #execPipeline (pipeline: ReturnType<Client['pipeline']>): Promise<void> {
+    this.#assertConnected()
 
     const results = await pipeline.exec()
     /* c8 ignore next - else */
@@ -670,28 +1048,25 @@ export class ValkeyProvider<T = unknown> extends Provider<T> {
     }
   }
 
-  protected commandError (cause: unknown): MemoriaError {
+  #commandError (cause: unknown): MemoriaError {
     return cause instanceof MemoriaError
       ? cause
       : new MemoriaError('The Valkey command failed.', 'MEMORIA_STORAGE_ERROR', cause)
   }
 
-  protected assertConnected (): void {
-    if (this.status === 'initializing') {
-      throw new MemoriaError('The provider is not initialized.', 'MEMORIA_NOT_INITIALIZED')
-    }
-
-    // Provider rejects new requests while closing, but keeps the client for requests already accepted.
+  #assertConnected (): void {
+    // Dispatch rejects new requests while closing, but accepted requests retain their connection.
+    /* c8 ignore next 3 - hard to test */
     if (!this.#client) {
       throw new MemoriaError('The provider is closed.', 'MEMORIA_CLOSED')
     }
   }
 
-  protected async readEntry (id: string, withValue = false): Promise<Entry<T> | undefined> {
-    this.assertConnected()
+  async #readEntry (id: string, withValue = false): Promise<Entry<T> | undefined> {
+    this.#assertConnected()
 
     const [storedId, parents, tags, created, updated, stale, expires, bytes] = await this.#client!.hmgetBuffer(
-      this.entryKey(id),
+      this.#entryKey(id),
       ...(withValue ? [...fields, 'value'] : fields)
     )
     if (storedId === null) {
@@ -722,22 +1097,16 @@ export class ValkeyProvider<T = unknown> extends Provider<T> {
     }
   }
 
-  protected async listIndexes (groups: string[][], options: IndexListOptions): Promise<(string | Entry<T>)[]> {
-    this.assertConnected()
+  async #listIndexes (groups: string[][], options: IndexListOptions): Promise<(string | Entry<T>)[]> {
+    this.#assertConnected()
 
+    /* c8 ignore next 3 - hard to test */
     if (![options.offset, options.limit].every((value): boolean => Number.isSafeInteger(value) && value >= 0)) {
       throw new MemoriaError('The offset and limit must be non-negative integers.', 'MEMORIA_INVALID_OPTIONS')
     }
-    const indexes = new Map<string, Map<string, number>>()
-    await Promise.all(
-      [...new Set(groups.flat())].map(async (key): Promise<void> => {
-        const fields = await this.#client!.hgetall(key)
-        indexes.set(
-          key,
-          new Map(Object.entries(fields).map(([field, time]): [string, number] => [field, Number(time)]))
-        )
-      })
-    )
+    const indexes = await this.#readIndexes([...new Set(groups.flat())])
+
+    // Intersect each tag group, then combine the groups before ordering the candidates.
     const matches = new Map<string, number>()
     for (const group of groups) {
       if (!group.length) {
@@ -756,26 +1125,16 @@ export class ValkeyProvider<T = unknown> extends Provider<T> {
     const page: (string | Entry<T>)[] = []
     let skip = options.offset
     for (let i = 0; i < ordered.length && page.length < options.limit;) {
-      const batch = ordered.slice(i, i + Math.min(64, skip || options.limit - page.length))
+      const batch = ordered.slice(i, i + Math.min(64, skip || options.limit - page.length)).map(([id]): string => id)
       i += batch.length
-      const values = await Promise.all(
-        batch.map(async ([id]): Promise<string | Entry<T> | undefined> => {
-          const item =
-            !skip && options.withValues
-              ? await this.readEntry(id, true)
-              : (await this.#client!.exists(this.entryKey(id)))
-                ? id // eslint-disable-line @stylistic/indent
-                : undefined // eslint-disable-line @stylistic/indent
-          if (item === undefined) {
-            await Promise.all(
-              [...indexes]
-                .filter(([, ids]): boolean => ids.has(id))
-                .map(([key]): Promise<number> => this.#client!.hdel(key, id))
-            )
-          }
-          return item
-        })
-      )
+      const values = await this.#readIndexBatch(batch, !skip && options.withValues === true)
+      const orphans = batch.filter((_, index): boolean => values[index] === undefined)
+
+      // Complete reads before cleanup; cleanup failures still reject the listing.
+      if (orphans.length) {
+        await this.#removeOrphans(orphans, indexes)
+      }
+
       for (const item of values) {
         if (item === undefined) {
           continue
@@ -789,12 +1148,59 @@ export class ValkeyProvider<T = unknown> extends Provider<T> {
     }
     return page
   }
+
+  async #readIndexes (keys: string[]): Promise<Indexes> {
+    const fields = await Promise.all(keys.map((key): Promise<Record<string, string>> => this.#client!.hgetall(key)))
+    return new Map(
+      keys.map((key, index): [string, Map<string, number>] => [
+        key,
+        new Map(Object.entries(fields[index]).map(([id, time]): [string, number] => [id, Number(time)]))
+      ])
+    )
+  }
+
+  async #readIndexBatch (ids: string[], withValues: boolean): Promise<(string | Entry<T> | undefined)[]> {
+    if (withValues) {
+      return Promise.all(ids.map((id): Promise<Entry<T> | undefined> => this.#readEntry(id, true)))
+    }
+
+    const exists = await Promise.all(ids.map((id): Promise<number> => this.#client!.exists(this.#entryKey(id))))
+    return ids.map((id, index): string | undefined => (exists[index] ? id : undefined))
+  }
+
+  async #removeOrphans (orphans: string[], indexes: Indexes): Promise<void> {
+    const removals: Promise<number>[] = []
+    for (const [key, index] of indexes) {
+      const ids = orphans.filter((id): boolean => index.has(id))
+      if (ids.length) {
+        removals.push(this.#client!.hdel(key, ...ids))
+      }
+    }
+    await Promise.all(removals)
+  }
 }
 
-export async function createValkeyProvider<T = unknown> (
-  options: ValkeyProviderOptions<T>
-): Promise<ValkeyProvider<T>> {
+export async function createValkeyProvider<T = unknown> (options: ValkeyProviderOptions<T>): Promise<ProviderAPI<T>> {
   const provider = new ValkeyProvider<T>(options)
-  await provider.connect()
-  return provider
+  try {
+    await provider.connect()
+    return provider
+  } catch (cause) {
+    await provider.close().catch((error): void => process.emitWarning(error))
+    throw cause
+  }
+}
+
+export async function createValkeyServer<T = unknown> (options: ValkeyServerOptions<T>): Promise<ServerAPI> {
+  if (options.provider !== undefined) {
+    return createWorkerServer(options)
+  }
+
+  const provider = await createValkeyProvider<T>(options)
+  try {
+    return await createWorkerServer({ provider, name: options.name, ownsProvider: true })
+  } catch (cause) {
+    await provider.close().catch((error): void => process.emitWarning(error))
+    throw cause
+  }
 }

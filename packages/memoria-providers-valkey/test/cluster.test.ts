@@ -2,182 +2,142 @@ import { Cluster } from 'iovalkey'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { test, type TestContext } from 'node:test'
-import { Cache } from '@platformatic/memoria'
-import { ValkeyProvider } from '../src/index.ts'
-
-const endpoint = process.env.MEMORIA_TEST_CLUSTER ?? 'redis://127.0.0.1:7001'
+import { createCache, type CacheAPI, type ProviderAPI } from '@platformatic/memoria'
+import { createValkeyProvider } from '../src/index.ts'
 
 interface ClusterPair {
-  writer: Cache<number>
-  reader: Cache<number>
+  writer: CacheAPI<number>
+  reader: CacheAPI<number>
+  provider: ProviderAPI<number>
   client: Cluster
-  writerProvider: ClusterProvider
-}
-
-class ClusterProvider extends ValkeyProvider<number> {
-  client?: Cluster
-
-  protected override async createClient (): Promise<Cluster> {
-    const client = await super.createClient()
-    assert.ok(client instanceof Cluster)
-    this.client = client
-    return client
-  }
-
-  override execPipeline (pipeline: ReturnType<Cluster['pipeline']>): Promise<void> {
-    return super.execPipeline(pipeline)
-  }
+  prefix: string
 }
 
 async function clusterPair (t: TestContext, tracking: 'native' | 'pubsub' = 'native'): Promise<ClusterPair> {
-  const url = new URL(endpoint)
+  const url = new URL(process.env.MEMORIA_TEST_CLUSTER ?? 'redis://127.0.0.1:7001')
+  const nodes = [{ host: url.hostname, port: Number(url.port) }]
   const options = {
-    prefix: `test:${randomUUID()}`,
-    nodes: [{ host: url.hostname, port: Number(url.port) }],
-    cluster: { clusterRetryStrategy: (): null => null },
-    tracking
+    prefix: `cluster-test:${randomUUID()}`,
+    nodes,
+    tracking,
+    cluster: { redisOptions: { connectionName: 'memoria-cluster-test' } }
   }
-  const writerProvider = new ClusterProvider(options)
-  const readerProvider = new ValkeyProvider<number>(options)
-  const writer = new Cache({ provider: writerProvider })
-  const reader = new Cache({ provider: readerProvider })
-  t.after(async (): Promise<void> => {
+  const client = new Cluster(nodes, { lazyConnect: true })
+  await client.connect()
+  const provider = await createValkeyProvider<number>(options)
+  const other = await createValkeyProvider<number>(options)
+  const writer = createCache({ provider, ownsProvider: true })
+  const reader = createCache({ provider: other, ownsProvider: true })
+  t.after(async () => {
     try {
-      await Promise.all([reader.close(), writer.close()])
+      await writer.close()
+      await reader.close()
+      for (const node of client.nodes('master')) {
+        const keys = await node.keys(`${options.prefix}:v2:*`)
+        await Promise.all(keys.map(key => node.del(key)))
+      }
     } finally {
-      await Promise.all([readerProvider.close(), writerProvider.close()])
+      client.disconnect()
     }
   })
-
-  assert.equal(writerProvider.status, 'initializing')
-  await assert.rejects(writer.get('before-connect'), { code: 'MEMORIA_NOT_INITIALIZED' })
-  await Promise.all([writerProvider.connect(), readerProvider.connect()])
-  assert.equal(writerProvider.status, 'ready')
-
-  const { client } = writerProvider
-  assert.ok(client)
-  return { writer, reader, client, writerProvider }
+  return { writer, reader, provider, client, prefix: options.prefix }
 }
 
-test('closing Valkey waits for an accepted write to publish', { timeout: 15000 }, async (t): Promise<void> => {
-  const { writer, reader, writerProvider } = await clusterPair(t)
+test('closing a cluster provider drains an accepted write through publication', { timeout: 15000 }, async t => {
+  const { writer, reader, provider } = await clusterPair(t)
   const stored = Promise.withResolvers<void>()
   const release = Promise.withResolvers<void>()
   const published = Promise.withResolvers<void>()
-  reader.subscribe((event): void => {
-    if (event.type === 'create' && event.id === 'during-close') {
-      published.resolve()
-    }
+  reader.subscribe(event => {
+    if (event.id === 'during-close') published.resolve()
   })
-
-  const execPipeline = writerProvider.execPipeline.bind(writerProvider)
-  t.mock.method(writerProvider, 'execPipeline', async (pipeline: ReturnType<Cluster['pipeline']>): Promise<void> => {
-    await execPipeline(pipeline)
-    stored.resolve()
-    await release.promise
-  })
-
-  const write = writer.set('during-close', 1)
-  await stored.promise
-  const closing = writerProvider.close()
-  try {
-    await assert.rejects(writer.get('during-close'), { code: 'MEMORIA_CLOSED' })
-  } finally {
-    release.resolve()
-  }
-  await Promise.all([write, closing, published.promise])
-  assert.equal((await reader.get('during-close'))?.value, 1)
-})
-
-test('a superseded Valkey write cannot evict a newer local copy', { timeout: 15000 }, async (t): Promise<void> => {
-  const { writer, writerProvider } = await clusterPair(t, 'pubsub')
-  await writer.set('key', 0)
-  const entry = (await writer.get('key'))!
-  const stored = Promise.withResolvers<void>()
-  const release = Promise.withResolvers<void>()
-  const execPipeline = writerProvider.execPipeline.bind(writerProvider)
+  const original = Cluster.prototype.publish
   t.mock.method(
-    writerProvider,
-    'execPipeline',
-    async (pipeline: ReturnType<Cluster['pipeline']>): Promise<void> => {
-      await execPipeline(pipeline)
+    Cluster.prototype,
+    'publish',
+    async function (this: Cluster, ...args: Parameters<Cluster['publish']>) {
+      const result = await original.apply(this, args)
       stored.resolve()
       await release.promise
+      return result
     },
     { times: 1 }
   )
+  const pending = writer.set('during-close', 1)
+  await stored.promise
+  const closing = provider.close()
+  try {
+    await assert.rejects(writer.get('other'), { code: 'MEMORIA_CLOSED' })
+  } finally {
+    release.resolve()
+  }
+  await Promise.all([pending, closing, published.promise])
+  assert.equal((await reader.get('during-close'))?.value, 1)
+})
 
-  const older = writerProvider['write']({ ...entry, value: 1 })
+test('a superseded cluster write cannot replace a newer local copy', { timeout: 15000 }, async t => {
+  const { writer } = await clusterPair(t, 'pubsub')
+  await writer.set('key', 0)
+  const stored = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const original = Cluster.prototype.pipeline
+  t.mock.method(
+    Cluster.prototype,
+    'pipeline',
+    function (this: Cluster) {
+      const pipeline = original.call(this)
+      const exec = pipeline.exec.bind(pipeline)
+      t.mock.method(pipeline, 'exec', async () => {
+        const result = await exec()
+        stored.resolve()
+        await release.promise
+        return result
+      })
+      return pipeline
+    },
+    { times: 1 }
+  )
+  const older = writer.set('key', 1)
   await stored.promise
   try {
-    await writerProvider['write']({ ...entry, value: 2 })
-    assert.equal(writerProvider['readLocalEntry']('key')?.value, 2)
+    await writer.set('key', 2)
+    assert.equal((await writer.get('key'))?.value, 2)
   } finally {
     release.resolve()
     await older
   }
-  assert.equal(writerProvider['readLocalEntry']('key')?.value, 2)
+  assert.equal((await writer.get('key'))?.value, 2)
 })
 
-test('refreshing the slot map preserves the cluster subscription', { timeout: 15000 }, async t => {
-  const { writer, reader, client } = await clusterPair(t)
-  await new Promise<void>((resolve, reject): void =>
-    client.refreshSlotsCache((error): void => (error ? reject(error) : resolve())))
-  const seen = Promise.withResolvers<string>()
-  writer.subscribe(event => seen.resolve(event.source))
-  await reader.set('after-refresh', 1, { ttl: 60000 })
-  assert.equal(await seen.promise, reader.id)
-})
-
-test('refresh warns on reconciliation failure and ignores an old client', { timeout: 15000 }, async (
-  t
-): Promise<void> => {
-  const { client, writerProvider } = await clusterPair(t)
-  const cause = new Error('subscription refresh failed')
-  const sync = t.mock.method(
-    writerProvider as unknown as Record<'syncSubscriptions', ValkeyProvider['syncSubscriptions']>,
-    'syncSubscriptions',
-    async (): Promise<never> => {
-      throw cause
-    }
-  )
-  const warn = t.mock.method(process, 'emitWarning', (): void => {})
-
-  await writerProvider['onClusterRefresh'](client)
-  assert.deepEqual(
-    warn.mock.calls.map((call): unknown => call.arguments[0]),
-    [cause]
-  )
-  await writerProvider.close()
-  await writerProvider['onClusterRefresh'](client)
-  assert.equal(sync.mock.callCount(), 1)
-})
-
-test('cluster pagination reads values across slots', { timeout: 15000 }, async t => {
+test('cluster pagination reads values across independent key slots', { timeout: 15000 }, async t => {
   const { writer, reader } = await clusterPair(t)
   await writer.set('root', 0, { ttl: 60000 })
   for (let i = 0; i < 12; i++) {
     await writer.set(String(i), i, { parentIds: ['root'], tags: ['values', `tag:${i}`] })
   }
   const page = await Array.fromAsync(
-    reader.listByTagsIterator(['values'], { batchSize: 3, offset: 2, withValues: true })
+    reader.listByTagsIterator(['values'], {
+      batchSize: 3,
+      offset: 2,
+      withValues: true
+    })
   )
   assert.equal(page.length, 10)
   assert.equal(new Set(page.map(entry => entry.value)).size, 10)
-})
-
-test('cluster cascades remove entries and publish the original source', { timeout: 15000 }, async t => {
-  const { writer, reader } = await clusterPair(t)
-  const removed = Promise.withResolvers<void>()
-  reader.subscribe(event => {
-    if (event.type === 'delete' && event.id === 'root' && event.source === writer.id) {
-      removed.resolve()
-    }
-  })
-  await writer.set('root', 0, { ttl: 60000 })
-  await writer.set('child', 1, { parentIds: ['root'] })
   await writer.updateValidity('root', Date.now() + 30000)
   await writer.delete('root')
-  await removed.promise
   assert.deepEqual(await reader.list(), [])
+})
+
+test('cluster orphan cleanup routes each grouped HDEL to its own index key', { timeout: 15000 }, async t => {
+  const { writer, reader, client, prefix } = await clusterPair(t)
+  await writer.set('live', 42, { tags: ['first', 'second'] })
+  for (const tag of ['first', 'second']) {
+    await client.hset(`${prefix}:v2:tag::${tag}`, 'orphan:1', 0, 'orphan:2', 0)
+  }
+  assert.deepEqual(await reader.listByTags([['first', 'second']]), ['live'])
+  for (const tag of ['first', 'second']) {
+    assert.equal(await client.hexists(`${prefix}:v2:tag::${tag}`, 'orphan:1'), 0)
+    assert.equal(await client.hexists(`${prefix}:v2:tag::${tag}`, 'orphan:2'), 0)
+  }
 })

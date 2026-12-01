@@ -1,72 +1,52 @@
 import assert from 'node:assert/strict'
+import { once } from 'node:events'
 import { test } from 'node:test'
-import { setImmediate } from 'node:timers/promises'
-import { MessageChannel } from 'node:worker_threads'
-import { Provider, Server } from '../src/index.ts'
+import { Worker } from 'node:worker_threads'
+import { Provider, Server, createWorkerCache, createWorkerServer, type CacheEvent } from '../src/index.ts'
 
-test('a server without options starts and closes its own provider', async (t): Promise<void> => {
+test('a server factory returns a ready server and closes its default provider once', async t => {
   const closeProvider = t.mock.method(Provider.prototype, 'close')
-  const server = new Server()
-
-  try {
-    await server.start()
-    assert.equal(server.status, 'ready')
-    assert.match(server.id, /^[\da-f-]{36}$/)
-  } finally {
-    await server.close()
-  }
-
+  const server = await createWorkerServer()
+  assert.equal(server.status, 'ready')
+  assert.match(server.id, /^[\da-f-]{36}$/)
+  const closing = server.close()
+  assert.equal(server.close(), closing)
+  await closing
+  assert.equal(server.status, 'closed')
   assert.equal(closeProvider.mock.callCount(), 1)
-  await assert.rejects(server.start(), { code: 'MEMORIA_CLOSED' })
 })
 
-test('server startup rejects providers that are not ready', async (t): Promise<void> => {
-  class InitializingProvider extends Provider {
-    constructor () {
-      super()
-      this.lifecycleStatus = 'initializing'
-    }
-  }
-
-  const provider = new InitializingProvider()
-  const server = new Server({ provider })
-  t.after((): Promise<void> => server.close())
-  await assert.rejects(server.start(), { code: 'MEMORIA_NOT_INITIALIZED' })
+test('server construction rejects closed providers', async () => {
+  const provider = new Provider()
   await provider.close()
-  await assert.rejects(server.start(), { code: 'MEMORIA_CLOSED' })
+  assert.throws(() => new Server({ provider }), { code: 'MEMORIA_CLOSED' })
 })
 
-test('server startup can retry after a hook fails after readiness', async (t): Promise<void> => {
-  const cause = new Error('startup hook failed')
-  class RetryServer extends Server {
-    protected override async startListening (): Promise<void> {
-      await super.startListening()
-      throw cause
-    }
-  }
-  const server = new RetryServer()
-  t.after((): Promise<void> => server.close())
-  await assert.rejects(server.start(), cause)
-  assert.equal(server.status, 'initializing')
-  await assert.rejects(server.start(), cause)
-})
+for (const ownsProvider of [false, true]) {
+  test(`server startup cleans up a failed listener registration (owned: ${ownsProvider})`, async t => {
+    const cause = new Error('listener registration failed')
+    const provider = new Provider()
+    t.after(() => provider.close())
+    const previous = process.listenerCount('workerMessage')
+    t.mock.method(
+      process,
+      'on',
+      (): never => {
+        throw cause
+      },
+      { times: 1 }
+    )
+    await assert.rejects(createWorkerServer({ provider, ownsProvider }), {
+      code: 'MEMORIA_INITIALIZATION_FAILED',
+      cause
+    })
+    assert.equal(process.listenerCount('workerMessage'), previous)
+    if (ownsProvider) await provider.close()
+    assert.equal(provider.status, ownsProvider ? 'closed' : 'ready')
+  })
+}
 
-test('server startup wraps listener registration failures', async (t): Promise<void> => {
-  const cause = new Error('listener registration failed')
-  const server = new Server()
-  t.after((): Promise<void> => server.close())
-  t.mock.method(
-    process,
-    'on',
-    (): never => {
-      throw cause
-    },
-    { times: 1 }
-  )
-  await assert.rejects(server.start(), { code: 'MEMORIA_INITIALIZATION_FAILED', cause })
-})
-
-test('server close wraps an owned provider failure', async (t): Promise<void> => {
+test('server close wraps an owned provider failure', async t => {
   const cause = new Error('provider cleanup failed')
   t.mock.method(Provider.prototype, 'close', async (): Promise<never> => {
     throw cause
@@ -76,45 +56,65 @@ test('server close wraps an owned provider failure', async (t): Promise<void> =>
   assert.equal(server.status, 'closed')
 })
 
-test('server reports a rejected message hook but ignores messages after close', async (t): Promise<void> => {
-  const cause = new Error('message hook failed')
-  class FailingServer extends Server {
-    protected override async handleMessage (): Promise<never> {
-      throw cause
-    }
-  }
-  const warn = t.mock.method(process, 'emitWarning', (): void => {})
-  const server = new FailingServer()
-  t.after((): Promise<void> => server.close())
-  await server.start()
-  const { port1, port2 } = new MessageChannel()
-  t.after((): void => {
-    port1.close()
-    port2.close()
-  })
-
-  // Call the message hook directly to control when its rejection is observed.
-  server['onPortMessage'](port1, 'message')
-  await setImmediate()
+test('a server leaves a borrowed provider open', async () => {
+  const provider = new Provider()
+  const server = await createWorkerServer({ provider })
   await server.close()
-  server['onPortMessage'](port1, 'late message')
-  await setImmediate()
-  assert.deepEqual(
-    warn.mock.calls.map((call): unknown => call.arguments[0]),
-    [cause]
-  )
+  assert.equal(provider.status, 'ready')
+  await provider.close()
 })
 
-test('a server leaves a supplied provider open', async (): Promise<void> => {
-  const provider = new Provider()
-  const server = new Server({ provider })
+test(
+  'real worker clients share entries, events, invalidation and graceful server shutdown',
+  {
+    timeout: 5000
+  },
+  async t => {
+    const worker = new Worker(new URL('./worker.ts', import.meta.url))
+    t.after(() => worker.terminate())
+    await once(worker, 'message')
+    const options = { threadId: worker.threadId, name: 'worker' }
+    const writer = await createWorkerCache<number>(options)
+    const reader = await createWorkerCache<number>(options)
+    t.after(() => writer.close())
+    t.after(() => reader.close())
+    const events: CacheEvent[] = []
+    reader.subscribe(event => {
+      events.push(event)
+    })
+    await reader.get('barrier')
 
-  try {
-    await server.start()
-    await server.close()
-    assert.equal(provider.status, 'ready')
-  } finally {
-    await server.close()
-    await provider.close()
+    await writer.set('parent', 1)
+    await writer.set('child', 2, { parentIds: ['parent'], tags: ['tag'] })
+    assert.equal((await reader.get('child'))?.value, 2)
+    assert.deepEqual(await reader.listByTags(['tag']), ['child'])
+    await writer.delete('parent')
+    await reader.get('barrier')
+    assert.equal(await reader.get('child'), undefined)
+    assert.ok(events.some(event => event.id === 'child' && event.type === 'delete' && event.source === writer.id))
+
+    const disconnected = Promise.withResolvers<Error | undefined>()
+    reader.onClose(disconnected.resolve)
+    worker.postMessage('close')
+    await once(worker, 'message')
+    const error = await disconnected.promise
+    assert.ok(error && 'code' in error)
+    assert.equal(error.code, 'MEMORIA_DISCONNECTED')
+    assert.equal(reader.status, 'closed')
   }
+)
+
+test('terminating a real hosting worker rejects an outstanding request', { timeout: 5000 }, async t => {
+  const worker = new Worker(new URL('./worker.ts', import.meta.url), { workerData: 'hang' })
+  t.after(() => worker.terminate())
+  await once(worker, 'message')
+  const cache = await createWorkerCache({ threadId: worker.threadId, name: 'worker' })
+  t.after(() => cache.close())
+  const waiting = once(worker, 'message')
+  const pending = assert.rejects(cache.get('wait'), { code: 'MEMORIA_DISCONNECTED' })
+  await waiting
+  await worker.terminate()
+  await pending
+  await cache.close()
+  assert.equal(cache.status, 'closed')
 })

@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { setImmediate } from 'node:timers/promises'
 import { MessageChannel } from 'node:worker_threads'
-import { Cache, Provider, Server, type CacheEvent, type Request } from '../src/index.ts'
+import { Cache, Provider, Server, createWorkerCache, type CacheEvent } from '../src/index.ts'
+import type { ProviderOperation, ProviderResult } from '../src/types.ts'
 import { Protocol } from '../src/shared.ts'
 import { attachPort } from './ports.ts'
 
@@ -16,28 +17,28 @@ class GateProvider extends Provider {
     this.release = Promise.withResolvers()
   }
 
-  protected override async handle (message: Request, peer: string): Promise<unknown> {
-    if (message.type === 'test.wait') {
+  override async dispatch<O extends ProviderOperation> (
+    operation: O,
+    source: string
+  ): Promise<ProviderResult<unknown, O>> {
+    if (operation.type === Protocol.GET && operation.key === 'wait') {
       this.started.resolve()
       await this.release.promise
-      return peer
     }
-    return super.handle(message, peer)
+    return super.dispatch(operation, source)
   }
 }
 
-test('close drains custom requests and rejects new ones', async t => {
+test('close drains pending requests and rejects new ones', async t => {
   const provider = new GateProvider()
   const server = new Server({ provider })
   const cache = new Cache({ provider })
   t.after(() => provider.close())
   t.after(() => server.close())
   t.after((): Promise<void> => cache.close())
-  await server.start()
-  const remote = new Cache({ messagePort: attachPort() })
+  const remote = await createWorkerCache({ messagePort: attachPort() })
   t.after(() => remote.close())
-  await remote.connect()
-  const pending = remote['request']('test.wait')
+  const pending = remote.get('wait')
   await provider.started.promise
   const draining = remote.close()
   try {
@@ -46,9 +47,11 @@ test('close drains custom requests and rejects new ones', async t => {
   } finally {
     provider.release.resolve()
   }
-  assert.equal(await pending, remote.id)
+  assert.equal(await pending, undefined)
   await draining
-  await assert.rejects(cache['request']('unknown'), { code: 'MEMORIA_UNKNOWN_MESSAGE' })
+  await assert.rejects(provider.dispatch({ type: 'unknown' } as unknown as ProviderOperation, cache.id), {
+    code: 'MEMORIA_UNKNOWN_MESSAGE'
+  })
   await cache.close()
   assert.equal(provider.status, 'ready')
 })
@@ -56,27 +59,27 @@ test('close drains custom requests and rejects new ones', async t => {
 test('connect and request timeouts have distinct codes', async t => {
   const { port1, port2 } = new MessageChannel()
   t.after(() => port2.close())
-  const cache = new Cache({ messagePort: port1, connectTimeout: 20, requestTimeout: 20 })
+  await assert.rejects(createWorkerCache({ messagePort: port1, connectTimeout: 20 }), {
+    code: 'MEMORIA_CONNECT_FAILED'
+  })
+  const next = new MessageChannel()
+  t.after(() => next.port2.close())
+  next.port2.postMessage({ type: Protocol.READY })
+  const cache = await createWorkerCache({ messagePort: next.port1, requestTimeout: 20 })
   t.after(() => cache.close())
-  await assert.rejects(cache.connect(), { code: 'MEMORIA_CONNECT_FAILED' })
-  assert.equal(cache.status, 'initializing')
-
-  port2.postMessage({ type: Protocol.READY })
-  await cache.connect()
   await assert.rejects(cache.get('key'), { code: 'MEMORIA_TIMEOUT' })
 })
 
 test('losing the server rejects an in-flight request and prevents reuse', async t => {
   const { port1, port2 } = new MessageChannel()
-  const cache = new Cache({ messagePort: port1 })
-  t.after(() => cache.close())
   port2.postMessage({ type: Protocol.READY })
+  const cache = await createWorkerCache({ messagePort: port1 })
+  t.after(() => cache.close())
   port2.once('message', msg => {
     assert.equal(msg.type, Protocol.GET)
     assert.equal(msg.source, cache.id)
     port2.close()
   })
-  await cache.connect()
   const disconnected = Promise.withResolvers<Error | undefined>()
   cache.onClose(disconnected.resolve)
   await assert.rejects(cache.get('missing'), { code: 'MEMORIA_DISCONNECTED' })
@@ -84,25 +87,21 @@ test('losing the server rejects an in-flight request and prevents reuse', async 
   assert.ok(error && 'code' in error)
   assert.equal(error.code, 'MEMORIA_DISCONNECTED')
   assert.equal(cache.status, 'closed')
-  await assert.rejects(cache.connect(), { code: 'MEMORIA_CLOSED' })
+  await assert.rejects(cache.get('again'), { code: 'MEMORIA_CLOSED' })
 })
 
 test('a remote cache transitions to ready and notifies voluntary close once', async t => {
   const { port1, port2 } = new MessageChannel()
-  const cache = new Cache({ messagePort: port1 })
+  port2.postMessage({ type: Protocol.READY })
+  const cache = await createWorkerCache({ messagePort: port1 })
   t.after(() => cache.close())
   t.after(() => port2.close())
 
   const onClose = t.mock.fn()
   cache.onClose((error): void => onClose(cache.status, error))
 
-  const connecting = cache.connect()
-  assert.equal(cache.connect(), connecting)
-  assert.equal(cache.status, 'initializing')
-  assert.equal(onClose.mock.callCount(), 0)
-  port2.postMessage({ type: Protocol.READY })
-  await connecting
   assert.equal(cache.status, 'ready')
+  assert.equal(onClose.mock.callCount(), 0)
 
   const closing = cache.close()
   assert.equal(cache.close(), closing)

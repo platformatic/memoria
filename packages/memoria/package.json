@@ -24,7 +24,7 @@
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "test": "node --test --test-reporter=cleaner-spec-reporter \"test/**/*.test.ts\"",
-    "test:coverage": "c8 -c ../../c8.config.json node --test --test-reporter=cleaner-spec-reporter \"test/**/*.test.ts\""
+    "test:coverage": "c8 -c ../../test/config/c8-config.json node --test --test-reporter=cleaner-spec-reporter \"test/**/*.test.ts\""
   },
   "dependencies": {
     "mnemonist": "^0.40.8"

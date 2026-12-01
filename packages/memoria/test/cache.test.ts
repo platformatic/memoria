@@ -2,11 +2,11 @@ import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { test, type TestContext } from 'node:test'
 import { Worker } from 'node:worker_threads'
-import { Cache, Provider, Server, type CacheEvent } from '../src/index.ts'
+import { Cache, Provider, Server, createWorkerCache, type CacheAPI, type CacheEvent } from '../src/index.ts'
 import { Protocol } from '../src/shared.ts'
 import { attachPort } from './ports.ts'
 
-async function openCache (t: TestContext, mode: string): Promise<Cache<number>> {
+async function openCache (t: TestContext, mode: string): Promise<CacheAPI<number>> {
   if (mode === 'local') {
     const cache = new Cache<number>()
     t.after((): Promise<void> => cache.close())
@@ -14,10 +14,8 @@ async function openCache (t: TestContext, mode: string): Promise<Cache<number>> 
   }
 
   const worker = new Worker(new URL('./worker.ts', import.meta.url), { workerData: mode })
-  const remote = once(worker, 'message').then(
-    ([port]): Cache<number> =>
-      new Cache(mode === 'messagePort' ? { messagePort: port } : { threadId: worker.threadId, name: 'worker' })
-  )
+  const remote = once(worker, 'message').then(([port]): Promise<CacheAPI<number>> =>
+    createWorkerCache(mode === 'messagePort' ? { messagePort: port } : { threadId: worker.threadId, name: 'worker' }))
   t.after(async (): Promise<void> => {
     try {
       const cache = await remote.catch((): undefined => undefined)
@@ -27,18 +25,16 @@ async function openCache (t: TestContext, mode: string): Promise<Cache<number>> 
     }
   })
 
-  const cache = await remote
-  await cache.connect()
-  return cache
+  return remote
 }
 
 test('a thread without a matching default server rejects the connection', async t => {
   const worker = new Worker(new URL('./worker.ts', import.meta.url))
   t.after(() => worker.terminate())
   await once(worker, 'message')
-  const cache = new Cache({ threadId: worker.threadId, connectTimeout: 100 })
-  t.after((): Promise<void> => cache.close())
-  await assert.rejects(cache.connect(), { code: 'MEMORIA_CONNECT_FAILED' })
+  await assert.rejects(createWorkerCache({ threadId: worker.threadId, connectTimeout: 100 }), {
+    code: 'MEMORIA_CONNECT_FAILED'
+  })
 })
 
 for (const mode of ['local', 'messagePort', 'threadId']) {
@@ -121,15 +117,14 @@ for (const mode of ['local', 'messagePort', 'threadId']) {
 test('subscriptions follow their own port through unsubscribe and disconnect', async t => {
   const provider = new Provider()
   const server = new Server({ provider })
-  await server.start()
   t.after(() => server.close())
   t.after(() => provider.close())
 
   const port = attachPort()
-  const other = new Cache({ messagePort: attachPort() })
+  const other = await createWorkerCache({ messagePort: attachPort() })
   t.after(() => port.close())
   t.after(() => other.close())
-  await Promise.all([once(port, 'message'), other.connect()])
+  await once(port, 'message')
   const seen: string[] = []
   other.subscribe((event): void => {
     seen.push(event.id)
@@ -207,10 +202,8 @@ test('remote disconnect closes the cache but leaves the shared provider open', a
   const server = new Server({ provider })
   t.after(() => provider.close())
   t.after(() => server.close())
-  await server.start()
-  const cache = new Cache({ messagePort: attachPort() })
+  const cache = await createWorkerCache({ messagePort: attachPort() })
   t.after((): Promise<void> => cache.close())
-  await cache.connect()
   const disconnected = Promise.withResolvers<Error | undefined>()
   cache.onClose(disconnected.resolve)
   await assert.rejects(

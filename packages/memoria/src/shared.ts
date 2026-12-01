@@ -1,19 +1,9 @@
-import type { MessagePort, TransferListItem } from 'node:worker_threads'
-import type { CacheEvent, ChildrenIteratorOptions, GetOptions, SetOptions, TagFilter } from './types.ts'
+import type { MessagePort } from 'node:worker_threads'
+import type { SetOptions, TagFilter, Unsubscribe } from './types.ts'
 
-export class MemoriaError extends Error {
-  readonly code: string
-
-  constructor (message: string, code: string, cause?: unknown) {
-    super(message, { cause })
-    this.code = code
-  }
-}
-
-export const kDispatch = Symbol('plt.memoria.dispatch')
 export const kPortClosingListener = Symbol('plt.memoria.portClosingListener')
 export const kPortMessagingListener = Symbol('plt.memoria.portMessagingListener')
-export const kUnsubscribe = Symbol('plt.memoria.unsubscribe')
+export const kPortUnsubscribe = Symbol('plt.memoria.portUnsubscribe')
 
 export const Protocol = {
   CONNECT: 'plt.memoria.connect',
@@ -32,40 +22,20 @@ export const Protocol = {
   CHILDREN: 'plt.memoria.children'
 } as const
 
-export interface ConnectRequest {
-  type: typeof Protocol.CONNECT
-  name: string
-  port: MessagePort
-}
-
 export interface PortWithListeners extends MessagePort {
   [kPortClosingListener]?: () => void
   [kPortMessagingListener]?: (message: unknown) => void
+  [kPortUnsubscribe]?: Unsubscribe
 }
 
-export interface Request<T = unknown> {
-  type: string
-  key?: string
-  value?: T
-  options?: GetOptions & SetOptions & ChildrenIteratorOptions
-  tags?: TagFilter
-  expiresAt?: number | null
-}
+export class MemoriaError extends Error {
+  readonly code: string
 
-export interface Message<T = unknown> extends Request<T> {
-  id?: number
-  source?: string
-  result?: unknown
-  error?: Error
-  code?: string
-  event?: CacheEvent
+  constructor (message: string, code: string, cause?: unknown) {
+    super(message, { cause })
+    this.code = code
+  }
 }
-
-export interface SerializedMessage {
-  message: unknown
-  transferList?: TransferListItem[]
-}
-
 export function isValidName (value: unknown, allowEmpty = false): value is string {
   return typeof value === 'string' && (allowEmpty || value.length > 0) && value.isWellFormed() && !/[{}]|::/.test(value)
 }

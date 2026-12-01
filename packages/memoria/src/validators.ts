@@ -1,1 +1,1 @@
-export { isValidName, validateEntryNames, validateName, validateTagFilter } from './shared.ts'
+export { isValidName, validateName, validateEntryNames, validateTagFilter } from './shared.ts'

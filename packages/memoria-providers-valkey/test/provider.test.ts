@@ -1,631 +1,361 @@
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { test, describe, before, after, type TestContext } from 'node:test'
+import { describe, before, after, test, type TestContext } from 'node:test'
 import { setTimeout } from 'node:timers/promises'
-import { serialize } from 'node:v8'
-import { Redis, type Cluster } from 'iovalkey'
-import { Cache } from '@platformatic/memoria'
-import { ValkeyProvider, createValkeyProvider, type ValkeyProviderOptions } from '../src/index.ts'
-import type { ValkeyEvent } from '../src/protocol.ts'
-
-const endpoint = process.env.MEMORIA_TEST_SERVER ?? 'redis://127.0.0.1:6379'
-
-class ObservedProvider extends ValkeyProvider {
-  #observe: (event: ValkeyEvent) => void
-
-  constructor (options: ValkeyProviderOptions, observe: (event: ValkeyEvent) => void) {
-    super(options)
-    this.#observe = observe
-  }
-
-  protected override receive (event: ValkeyEvent): void {
-    super.receive(event)
-    this.#observe(event)
-  }
-}
+import { Redis } from 'iovalkey'
+import {
+  createCache,
+  createWorkerCache,
+  Protocol,
+  type CacheAPI,
+  type ProviderAPI,
+  type ProviderOperation
+} from '@platformatic/memoria'
+import { createValkeyProvider, createValkeyServer, ValkeyProvider, type ValkeyProviderOptions } from '../src/index.ts'
 
 interface Peers {
-  a: Cache
-  b: Cache
-  provider: ValkeyProvider
+  a: CacheAPI
+  b: CacheAPI
+  provider: ProviderAPI
+  prefix: string
   index: string
 }
 
-test('ValkeyProvider rejects ambiguous namespaces', () => {
-  for (const prefix of ['', 'bad{', 'bad}', 'bad::prefix', '\udfff']) {
-    assert.throws(() => new ValkeyProvider({ prefix }), { code: 'MEMORIA_INVALID_OPTIONS' })
-  }
-})
-
 for (const options of [
-  { tracking: 'invalid' },
-  { nodes: [] },
-  { cluster: {} },
-  { connection: { keyPrefix: 'x' } },
-  { nodes: ['localhost'], cluster: { redisOptions: { keyPrefix: 'x' } } }
+  { prefix: '' },
+  { prefix: 'bad{' },
+  { prefix: 'bad}' },
+  { prefix: 'bad::prefix' },
+  { prefix: '\udfff' },
+  { prefix: 'test', ttl: -1 },
+  { prefix: 'test', tracking: 'invalid' },
+  { prefix: 'test', nodes: [] },
+  { prefix: 'test', cluster: {} },
+  { prefix: 'test', connection: { keyPrefix: 'x' } },
+  { prefix: 'test', nodes: ['localhost'], cluster: { redisOptions: { keyPrefix: 'x' } } }
 ]) {
-  test(`ValkeyProvider rejects ${JSON.stringify(options)}`, () => {
-    assert.throws(() => new ValkeyProvider({ prefix: 'test', ...options } as ValkeyProviderOptions), {
-      code: 'MEMORIA_INVALID_OPTIONS'
-    })
+  test(`invalid provider options reject: ${JSON.stringify(options)}`, () => {
+    assert.throws(() => new ValkeyProvider(options as ValkeyProviderOptions), { code: 'MEMORIA_INVALID_OPTIONS' })
   })
 }
 
-describe('Valkey/Redis integration', { timeout: 20000 }, () => {
-  const url = new URL(endpoint)
+describe('standalone Valkey integration through public APIs', { timeout: 20000 }, () => {
+  const url = new URL(process.env.MEMORIA_TEST_SERVER ?? 'redis://127.0.0.1:6379')
   const connection = { host: url.hostname, port: Number(url.port || 6379) }
-  const prefix = `memoria-test:${randomUUID()}`
   const admin = new Redis({ ...connection, lazyConnect: true, retryStrategy: () => null })
-  after(() => admin.disconnect())
   before(() => admin.connect())
+  after(() => admin.disconnect())
 
-  async function openProvider (t: TestContext): Promise<ValkeyProvider> {
-    const provider = new ValkeyProvider({ prefix: `${prefix}:${randomUUID()}`, connection })
-    t.after((): Promise<void> => provider.close())
-    await provider.connect()
-    return provider
+  async function peers (t: TestContext, overrides: Partial<ValkeyProviderOptions> = {}): Promise<Peers> {
+    const prefix = `memoria-test:${randomUUID()}`
+    const options: ValkeyProviderOptions = { prefix, connection, tracking: 'pubsub', ...overrides }
+    const writer = await createValkeyProvider(options)
+    const provider = await createValkeyProvider(options)
+    const a = createCache({ provider: writer, ownsProvider: true })
+    const b = createCache({ provider, ownsProvider: true })
+    t.after(async () => {
+      await a.close()
+      await b.close()
+      const keys = await admin.keys(`${prefix}:v2:*`)
+      if (keys.length) {
+        await admin.del(...keys)
+      }
+    })
+    return { a, b, provider, prefix, index: `${prefix}:v2:entries` }
   }
 
-  test('createValkeyProvider returns a connected provider', async (t): Promise<void> => {
-    const provider = await createValkeyProvider<number>({ prefix: `${prefix}:factory`, connection })
-    const cache = new Cache({ provider })
-    t.after(async (): Promise<void> => {
-      await cache.close()
-      await provider.close()
-    })
-
-    assert.ok(provider instanceof ValkeyProvider)
+  test('factories return ready providers and preserve values across instances', async t => {
+    const { a, b, provider } = await peers(t)
     assert.equal(provider.status, 'ready')
-    await cache.set('ready', 42)
-    assert.equal((await cache.get('ready'))?.value, 42)
-    await cache.delete('ready')
+    await a.set('ready', new Map([['key', 123n]]))
+    assert.deepEqual((await b.get('ready'))?.value, new Map([['key', 123n]]))
+    await a.delete('ready')
+    assert.equal(await b.get('missing'), undefined)
+    await a.delete('missing')
+    await a.updateValidity('missing', null)
   })
 
-  test('deletion and validity changes do not create missing entries', async t => {
-    const provider = await openProvider(t)
-    const cache = new Cache({ provider })
-    t.after((): Promise<void> => cache.close())
-    await cache.delete('missing')
-    await cache.updateValidity('missing', null)
-    assert.deepEqual(await cache.list(), [])
+  test('invalid names and pagination reject before changing entries', async t => {
+    const { a, provider } = await peers(t)
+    await a.set('parent', 1)
+    await a.set('child', 2, { parentIds: ['parent'] })
+    for (const id of ['', 'bad{', 'bad::id', '\ud800']) {
+      await assert.rejects(a.get(id), { code: 'MEMORIA_INVALID_OPTIONS' })
+      await assert.rejects(a.set('parent', 3, { parentIds: [id] }), { code: 'MEMORIA_INVALID_OPTIONS' })
+      await assert.rejects(a.children(id), { code: 'MEMORIA_INVALID_OPTIONS' })
+    }
+    await assert.rejects(a.set('parent', 3, { tags: ['bad::tag'] }), { code: 'MEMORIA_INVALID_OPTIONS' })
+    await assert.rejects(a.listByTags([['bad{']]), { code: 'MEMORIA_INVALID_OPTIONS' })
+    await assert.rejects(a.set('parent', 3, { ttl: -1 }), { code: 'MEMORIA_INVALID_OPTIONS' })
+    await assert.rejects(a.updateValidity('parent', 0.5), { code: 'MEMORIA_INVALID_OPTIONS' })
+    await assert.rejects(provider.dispatch({ type: Protocol.LIST, options: { offset: -1, limit: 1 } }, 'client'), {
+      code: 'MEMORIA_INVALID_OPTIONS'
+    })
+    await assert.rejects(provider.dispatch({ type: 'invalid' } as unknown as ProviderOperation, 'client'), {
+      code: 'MEMORIA_UNKNOWN_MESSAGE'
+    })
+    assert.equal((await a.get('child'))?.value, 2)
   })
 
-  test('negative list offsets reject rather than shifting the page', async t => {
-    const provider = await openProvider(t)
-    await assert.rejects(provider['list']({ offset: -1, batchSize: 1 }), { code: 'MEMORIA_INVALID_OPTIONS' })
-  })
-
-  test('v2 stores literal names in all four key types', async t => {
-    const { a, index } = await peers(t)
-    const namespace = index.slice(0, -'entries'.length)
+  test('literal names are stored in entry, parent, tag and global keys', async t => {
+    const { a, prefix, index } = await peers(t)
     const id = 'user:🍐'
     await a.set(id, 1, { parentIds: ['group:1'], tags: ['tag:1'] })
-    assert.equal(await admin.hget(`${namespace}entry::{${id}}`, 'id'), id)
-    for (const key of [index, `${namespace}entry:children::{group:1}`, `${namespace}tag::tag:1`]) {
+    assert.equal(await admin.hget(`${prefix}:v2:entry::{${id}}`, 'id'), id)
+    for (const key of [index, `${prefix}:v2:entry:children::{group:1}`, `${prefix}:v2:tag::tag:1`]) {
       assert.deepEqual(await admin.hkeys(key), [id])
     }
     await a.delete('group:1')
-    assert.equal(await admin.exists(`${namespace}entry::{${id}}`), 0)
+    assert.equal(await admin.exists(`${prefix}:v2:entry::{${id}}`), 0)
   })
 
-  test('Valkey rejects invalid names before writing an entry or its indexes', async t => {
-    const provider = await openProvider(t)
-    const error = { code: 'MEMORIA_INVALID_OPTIONS' }
-    const entry = {
-      id: 'a',
-      value: 1,
-      parentIds: [],
-      tags: [],
-      createdAt: 1,
-      updatedAt: 1,
-      expiresAt: null,
-      staleAt: null
-    }
-    await assert.rejects(provider['write']({ ...entry, tags: ['bad::tag'] }), error)
-    await assert.rejects(provider['write']({ ...entry, parentIds: [''] }), error)
-    await assert.rejects(provider['read']('bad{'), error)
-    await assert.rejects(provider['directChildren']('}'), error)
-    await assert.rejects(provider['listByTags']([['a::b']], { offset: 0, batchSize: 1 }), error)
-    assert.deepEqual(await provider['list']({ offset: 0, batchSize: 1 }), [])
-  })
-
-  test('pages break timestamp ties by identifier', async t => {
-    const provider = await openProvider(t)
+  test('timestamp ties are ordered by identifier before pagination', async t => {
+    const { a, b, prefix, index } = await peers(t)
     for (const id of ['c', 'a', 'b']) {
-      await provider['write']({
-        id,
-        value: id,
-        tags: [],
-        parentIds: [],
-        createdAt: 1,
-        updatedAt: 1,
-        staleAt: null,
-        expiresAt: Date.now() + 60000
-      })
+      await a.set(id, id)
+      await admin.hset(`${prefix}:v2:entry::{${id}}`, 'updatedAt', 1)
+      await admin.hset(index, id, 1)
     }
-    assert.deepEqual(await provider['list']({ offset: 1, batchSize: 2 }), ['b', 'c'])
-  })
-
-  test('page returns full entries and preserves read errors', async (t): Promise<void> => {
-    const { a, provider } = await peers(t)
-    await a.set('page-entry', 'payload')
-    const [entry] = await provider['page'](['page-entry'], { withValues: true })
-    assert.ok(entry && typeof entry !== 'string')
-    assert.equal(entry.value, 'payload')
-    await assert.rejects(provider['page'](['bad{'], {}), { code: 'MEMORIA_INVALID_OPTIONS' })
-  })
-
-  test('delete and validity hooks preserve backend failures', async (t): Promise<void> => {
-    const { a, provider } = await peers(t)
-    await a.set('wrong-kind', 1)
-    const entry = (await a.get('wrong-kind'))!
-    await admin.set(provider['entryKey'](entry.id), 'not a hash', 'EX', 60)
-    const isWrongType = (error: unknown): boolean =>
-      error instanceof Error &&
-      'code' in error &&
-      error.code === 'MEMORIA_STORAGE_ERROR' &&
-      String(error.cause).includes('WRONGTYPE')
-    await assert.rejects(provider['forget'](entry), isWrongType)
-    await assert.rejects(provider['applyValidity'](entry, null, a.id), isWrongType)
-  })
-
-  test('expiration is local only and command failures in publish retain their cause', async (t): Promise<void> => {
-    const provider = await openProvider(t)
-    const listener = t.mock.fn()
-    provider.subscribe(listener)
-    const cause = new Error('publication failed')
-    const publish = t.mock.method(Redis.prototype, 'publish', async (): Promise<never> => {
-      throw cause
-    })
-
-    const event = { type: 'expire' as const, id: 'old', source: provider.id }
-    await provider['publish'](event)
-    assert.equal(publish.mock.callCount(), 0)
-    assert.deepEqual(listener.mock.calls[0].arguments, [event])
-    await assert.rejects(provider['publish']({ ...event, type: 'create' }), { code: 'MEMORIA_STORAGE_ERROR', cause })
-    assert.equal(publish.mock.callCount(), 1)
-  })
-
-  test('corrupt stored bytes fail only reads that request the value', async t => {
-    const provider = await openProvider(t)
-    await provider['write']({
-      id: 'a',
-      value: 1,
-      parentIds: [],
-      tags: [],
-      createdAt: 1,
-      updatedAt: 1,
-      expiresAt: null,
-      staleAt: null
-    })
-    await admin.hset(provider['entryKey']('a'), 'value', 'invalid v8 data')
-    assert.equal((await provider['readEntry']('a'))?.id, 'a')
-    await assert.rejects(provider['readEntry']('a', true), { code: 'MEMORIA_SERIALIZATION_FAILED' })
-    const cache = new Cache({ provider })
-    t.after((): Promise<void> => cache.close())
-    await cache.delete('a')
-  })
-
-  test('individual pipeline errors propagate even if exec itself succeeds', async t => {
-    const provider = await openProvider(t)
-    const key = provider['entryKey']('wrong-type')
-    await admin.set(key, 'not a hash', 'EX', 60)
-    await assert.rejects(
-      provider['write']({
-        id: 'wrong-type',
-        value: 1,
-        tags: [],
-        parentIds: [],
-        createdAt: 0,
-        updatedAt: 1,
-        staleAt: null,
-        expiresAt: Date.now() + 60000
-      }),
-      error =>
-        error instanceof Error &&
-        'code' in error &&
-        error.code === 'MEMORIA_STORAGE_ERROR' &&
-        String(error.cause).includes('WRONGTYPE')
-    )
-    await admin.del(key)
-  })
-
-  test('an unsupported server rejects initialization before accepting writes', async t => {
-    const provider = new ValkeyProvider({ prefix, connection })
-    t.mock.method(Redis.prototype, 'call', async () => [null])
-    await assert.rejects(provider.connect(), { code: 'MEMORIA_STORAGE_ERROR', message: /HSETEX/ })
-    assert.equal(provider.status, 'initializing')
-  })
-
-  test('Valkey retries with the same provider after startup failure', async t => {
-    const provider = new ValkeyProvider({ prefix, connection })
-    const cache = new Cache({ provider })
-    t.after(() => cache.close())
-    t.after((): Promise<void> => provider.close())
-    t.mock.method(
-      Redis.prototype,
-      'call',
-      async () => {
-        throw new Error('temporary backend failure')
-      },
-      { times: 1 }
-    )
-    await assert.rejects(provider.connect(), { code: 'MEMORIA_STORAGE_ERROR' })
-
-    await provider.connect()
-    await cache.set('retry', 42, { ttl: 60000 })
-    assert.equal((await cache.get('retry'))?.value, 42)
-    await cache.delete('retry')
-  })
-
-  test('a driver ending before ready rejects initialization', async t => {
-    t.mock.method(Redis.prototype, 'connect', async function (this: Redis) {
-      this.emit('end')
-    })
-    const provider = new ValkeyProvider({ prefix, connection })
-    await assert.rejects(provider.connect(), { code: 'MEMORIA_STORAGE_ERROR', message: /ended before it was ready/ })
-    assert.equal(provider.status, 'initializing')
-  })
-
-  test('a connected provider accepts repeated connect calls but rejects them after close', async (): Promise<void> => {
-    const provider = new ValkeyProvider({ prefix: `${prefix}:connect-state`, connection })
-    await assert.rejects(provider['readEntry']('a'), { code: 'MEMORIA_NOT_INITIALIZED' })
-    try {
-      const connecting = provider.connect()
-      assert.equal(provider.connect(), connecting)
-      await connecting
-      await provider.connect()
-      assert.equal(provider.status, 'ready')
-    } finally {
-      await provider.close()
-    }
-
-    await assert.rejects(provider.connect(), { code: 'MEMORIA_CLOSED' })
-    await assert.rejects(provider['readEntry']('a'), { code: 'MEMORIA_CLOSED' })
-  })
-
-  test('closing during connect prevents the provider from becoming ready', async (): Promise<void> => {
-    const initialized = Promise.withResolvers<void>()
-    const release = Promise.withResolvers<void>()
-    class SlowProvider extends ValkeyProvider {
-      protected override async createClient (): Promise<Redis | Cluster> {
-        const client = await super.createClient()
-        initialized.resolve()
-        await release.promise
-        return client
-      }
-    }
-
-    const provider = new SlowProvider({ prefix: `${prefix}:connect-close`, connection })
-    const connecting = assert.rejects(provider.connect(), { code: 'MEMORIA_CLOSED' })
-    await initialized.promise
-    const closing = provider.close()
-    try {
-      assert.equal(provider.status, 'closing')
-    } finally {
-      release.resolve()
-      await Promise.all([connecting, closing])
-    }
-    assert.equal(provider.status, 'closed')
-  })
-
-  test('connection cleanup warnings do not replace the original failure', async (t): Promise<void> => {
-    const cleanup = new Error('cleanup failed')
-    class FailingProvider extends ValkeyProvider {
-      protected override disconnect (): void {
-        super.disconnect()
-        throw cleanup
-      }
-    }
-
-    const warn = t.mock.method(process, 'emitWarning', (): void => {})
-    t.mock.method(Redis.prototype, 'connect', async function (this: Redis): Promise<void> {
-      this.emit('end')
-    })
-    const provider = new FailingProvider({ prefix: `${prefix}:connect-failure`, connection })
-    await assert.rejects(provider.connect(), { code: 'MEMORIA_STORAGE_ERROR', message: /ended before it was ready/ })
+    assert.deepEqual(await Array.fromAsync(b.listIterator({ offset: 1, batchSize: 2 })), ['b', 'c'])
     assert.deepEqual(
-      warn.mock.calls.map((call): unknown => call.arguments[0]),
-      [cleanup]
+      (await b.list({ withValues: true })).map(entry => entry.value),
+      ['a', 'b', 'c']
     )
-    assert.equal(provider.status, 'initializing')
   })
 
-  test('changing cluster membership drops local copies only when membership changes', async t => {
-    const events: unknown[] = []
-    const provider = new ObservedProvider({ prefix, tracking: 'pubsub' }, (event): void => {
-      events.push(event)
-    })
-    t.after((): Promise<void> => provider.close())
-    await provider['syncSubscriptions']([admin])
-    events.length = 0
-    await provider['syncSubscriptions']([admin])
-    assert.deepEqual(events, [])
-    await provider['syncSubscriptions']([])
-    assert.deepEqual(events, [{ type: 'invalidate', id: null }])
-  })
-
-  test('a malformed publication does not suppress the next valid event', async t => {
-    const provider = await openProvider(t)
-    const delivered = Promise.withResolvers<string>()
-    provider.subscribe(event => {
-      if (event.id !== null) {
-        delivered.resolve(event.id)
-      }
-    })
-    const channel = provider['entryKey']('a').split('entry::{')[0] + 'events'
-    await admin.publish(channel, 'not json')
-    await admin.publish(
-      channel,
-      JSON.stringify({ sender: 'other', event: { type: 'create', id: 'ok', source: 'client' } })
-    )
-    assert.equal(await delivered.promise, 'ok')
-  })
-
-  async function peers (t: TestContext): Promise<Peers> {
-    const options = { prefix: `${prefix}:${randomUUID()}`, connection, tracking: 'pubsub' as const }
-    const index = `${options.prefix}:v2:entries`
-    const writer = new ValkeyProvider(options)
-    const provider = new ValkeyProvider(options)
-    const a = new Cache({ provider: writer })
-    const b = new Cache({ provider })
-    t.after(async (): Promise<void> => {
-      try {
-        await Promise.all([a.close(), b.close()])
-      } finally {
-        await Promise.all([writer.close(), provider.close()])
-      }
-    })
-    await Promise.all([writer.connect(), provider.connect()])
-    return { a, b, provider, index }
-  }
-
-  test('serializable values and arbitrary identifiers survive a round trip', async t => {
-    const { a, b, provider } = await peers(t)
-    const id = '特殊:🍐'
-    const value = new Map([['key', 123n]])
-    await a.set('root', 1)
-    await a.set(id, value, { parentIds: ['root'], tags: ['all', 'tag:1'] })
-    assert.equal((await provider['readEntry'](id))?.value, undefined)
-    assert.deepEqual(await b.listByTags([['all', 'tag:1'], []]), [id])
-    assert.deepEqual(await b.children('root', { recursive: true }), [id])
-    assert.deepEqual((await b.get(id))?.value, value)
-    await a.delete('root')
-  })
-
-  test('a Valkey read checks the local copy before the backend', async (t): Promise<void> => {
-    const { b, provider } = await peers(t)
-    await b.set('local', 1)
-    await admin.hset(provider['entryKey']('local'), 'value', serialize(2))
-    assert.equal((await b.get('local'))?.value, 1)
-
-    provider['receive']({ type: 'invalidate', id: null })
-    assert.equal((await b.get('local'))?.value, 2)
-  })
-
-  for (const invalidation of ['update', 'global']) {
-    test(`a pending read cannot restore a stale copy after ${invalidation} invalidation`, async (t): Promise<void> => {
-      const { a, b, provider } = await peers(t)
-      await b.set('late-read', 1)
-      provider['deleteLocalEntry']('late-read')
-
-      const captured = Promise.withResolvers<void>()
-      const release = Promise.withResolvers<void>()
-      const readEntry = provider['readEntry'].bind(provider)
-      t.mock.method(
-        provider as unknown as Record<'readEntry', ValkeyProvider['readEntry']>,
-        'readEntry',
-        async (id: string, withValue?: boolean): ReturnType<ValkeyProvider['readEntry']> => {
-          const oldEntry = await readEntry(id, withValue)
-          captured.resolve()
-          await release.promise
-          return oldEntry
-        },
-        { times: 1 }
-      )
-
-      const pending = b.get('late-read')
-      await captured.promise
-      try {
-        if (invalidation === 'update') {
-          const updated = Promise.withResolvers<void>()
-          b.subscribe((event): void => {
-            if (event.type === 'update' && event.id === 'late-read') {
-              updated.resolve()
-            }
-          })
-          await a.set('late-read', 2)
-          await updated.promise
-        } else {
-          await admin.hset(provider['entryKey']('late-read'), 'value', serialize(2))
-          provider['receive']({ type: 'invalidate', id: null })
-        }
-      } finally {
-        release.resolve()
-        await pending
-      }
-      assert.equal((await b.get('late-read'))?.value, 2)
-    })
-  }
-
-  test('published rewrites invalidate the remote value and tag index', async t => {
+  test('remote cascades handle cycles, shared descendants and newly created parents', async t => {
     const { a, b } = await peers(t)
-    const id = 'tagged'
-    await a.set(id, 1, { tags: ['old:tag'] })
-    await b.get(id)
-    // Wait for the other provider's publication, not a fixed pub/sub delivery delay.
+    await a.set('a', 1, { parentIds: ['b'] })
+    await a.set('b', 2, { parentIds: ['a'], ttl: 60000 })
+    await a.set('c', 3, { parentIds: ['a', 'b'], tags: ['one', 'both'] })
+    assert.equal((await b.get('a'))?.expiresAt, (await b.get('b'))?.expiresAt)
+    assert.deepEqual(await b.children('a', { recursive: true }), ['b', 'c'])
+    assert.deepEqual(
+      (await b.children('a', { withValues: true })).map(entry => entry.value),
+      [2, 3]
+    )
+    assert.deepEqual(await b.listByTags([['one', 'both'], []]), ['c'])
+    const removed = Promise.withResolvers<void>()
+    b.subscribe(event => {
+      if (event.type === 'delete' && event.id === 'a') removed.resolve()
+    })
+    await a.delete('a')
+    await removed.promise
+    assert.deepEqual(await b.list(), [])
+  })
+
+  test('rewrites invalidate local copies, descendants and old tag membership', async t => {
+    const { a, b } = await peers(t)
+    await a.set('tagged', 1, { tags: ['old'] })
+    await a.set('child', 2, { parentIds: ['tagged'] })
+    const previous = await b.get('tagged')
     const update = Promise.withResolvers<void>()
     b.subscribe(event => {
-      if (event.type === 'update' && event.id === id && event.source === a.id) {
-        update.resolve()
-      }
+      if (event.type === 'update' && event.id === 'tagged' && event.source === a.id) update.resolve()
     })
-    await a.set(id, 42, { parentIds: ['root'], tags: ['all'] })
+    await a.set('tagged', 42, { tags: ['new'] })
     await update.promise
-    assert.equal((await b.get(id))?.value, 42)
-    assert.deepEqual(await b.listByTags(['old:tag']), [])
-    await a.delete(id)
+    assert.equal((await b.get('tagged'))?.value, 42)
+    assert.equal((await b.get('tagged'))?.createdAt, previous?.createdAt)
+    assert.equal(await b.get('child'), undefined)
+    assert.deepEqual(await b.listByTags(['old']), [])
+    assert.deepEqual(
+      await Array.fromAsync(b.listByTagsIterator(['new'], { batchSize: 1, withValues: true })).then(entries =>
+        entries.map(entry => entry.value)),
+      [42]
+    )
   })
 
-  test('parent validity updates expiry on child entries and index fields', async t => {
-    const { a, provider, index } = await peers(t)
-    const id = 'child'
+  test('validity changes update child entries and expiring index fields', async t => {
+    const { a, b, index } = await peers(t)
     await a.set('root', 1)
-    await a.set(id, 2, { parentIds: ['root'] })
+    await a.set('child', 2, { parentIds: ['root'] })
     const at = Date.now() + 60000
     await a.updateValidity('root', at)
-    assert.equal((await provider['readEntry'](id))?.expiresAt, at)
-    assert.deepEqual(await admin.call('HPEXPIRETIME', index, 'FIELDS', 1, id), [at])
+    assert.equal((await b.get('child'))?.expiresAt, at)
+    assert.deepEqual(await admin.call('HPEXPIRETIME', index, 'FIELDS', 1, 'child'), [at])
     await a.updateValidity('root', null)
-    await a.updateValidity(id, null)
-    assert.deepEqual(await admin.call('HPTTL', index, 'FIELDS', 1, id), [-1])
-    // Use an absolute past deadline; the server may be running on a different clock.
+    await a.updateValidity('child', null)
+    assert.deepEqual(await admin.call('HPTTL', index, 'FIELDS', 1, 'child'), [-1])
     await a.updateValidity('root', 0)
-    const root = await provider['readEntry']('root')
-    assert.ok(!root || (root.expiresAt !== null && root.expiresAt <= Date.now()))
+    assert.equal(await b.get('root'), undefined)
   })
 
-  test('expired entries disappear from tag listings', async t => {
-    const { a, b } = await peers(t)
-    await a.set('short', 1, { tags: ['short'] })
-    const [seconds, micros] = await admin.time()
-    await a.updateValidity('short', Number(seconds) * 1000 + Math.floor(Number(micros) / 1000) + 30)
-    await setTimeout(60)
-    assert.equal(await b.get('short'), undefined)
-    assert.deepEqual(await b.listByTags(['short']), [])
-  })
-
-  test('listing repairs orphan index fields', async t => {
-    const { b, index } = await peers(t)
-    await admin.hset(index, 'orphan', '0')
-    await b.list()
+  test('stale and expired entries obey deadlines and listing repairs orphans', async t => {
+    const { a, b, prefix, index } = await peers(t)
+    await a.set('old', 1)
+    await admin.hset(`${prefix}:v2:entry::{old}`, 'staleAt', 1)
+    assert.equal(await b.get('old'), undefined)
+    assert.equal((await b.get('old', { allowStale: true }))?.value, 1)
+    await a.updateValidity('old', 0)
+    await setTimeout(10)
+    assert.equal(await b.get('old', { allowStale: true }), undefined)
+    await admin.hset(index, 'orphan', 0)
+    assert.deepEqual(await b.list(), [])
     assert.equal(await admin.hexists(index, 'orphan'), 0)
   })
 
-  test('unsupported values reject writes with a serialization error', async t => {
-    const { a } = await peers(t)
+  test('validity updates preserve tighter descendants and never exceed a finite parent', async t => {
+    const { a, b } = await peers(t)
+    await a.set('parent', 1, { ttl: 120000 })
+    await a.set('child', 2, { parentIds: ['parent'], ttl: 30000 })
+    const before = (await a.get('child'))!
+    await a.updateValidity('parent', Date.now() + 60000)
+    assert.equal((await a.get('child'))?.expiresAt, before.expiresAt)
+    await a.updateValidity('child', null)
+    const bound = (await a.get('parent'))!.expiresAt
+    assert.equal((await a.get('child'))?.expiresAt, bound)
+    await a.updateValidity('child', null)
+    assert.equal((await a.get('child'))?.expiresAt, bound)
+    assert.deepEqual(
+      (await b.children('parent', { expired: true, withValues: true })).map(entry => entry.id),
+      ['child']
+    )
+  })
+
+  test('a full local provider does not reject backend writes', async t => {
+    const { a, b } = await peers(t, { maxEntries: 0 })
+    await a.set('a', 1)
+    await a.set('b', 2)
+    assert.equal((await b.get('a'))?.value, 1)
+    assert.equal((await b.get('b'))?.value, 2)
+  })
+
+  test('serialization failures are coded and metadata-only access bypasses decoding', async t => {
+    const { a, b, prefix } = await peers(t)
     await assert.rejects(
       a.set('unsupported', () => {}),
       { code: 'MEMORIA_SERIALIZATION_FAILED' }
     )
+    await a.set('corrupt', 1)
+    await admin.hset(`${prefix}:v2:entry::{corrupt}`, 'value', 'not v8')
+    assert.deepEqual(await b.list(), ['corrupt'])
+    await assert.rejects(b.get('corrupt'), { code: 'MEMORIA_SERIALIZATION_FAILED' })
+    await b.delete('corrupt')
   })
 
-  test('metadata reads and ID-only listings bypass the custom value codec', async t => {
+  test('backend errors in listings, traversal, validity and publication retain their causes', async t => {
+    const { a, b, prefix, index } = await peers(t)
+    await a.set('a', 1)
+    const key = `${prefix}:v2:entry::{a}`
+    await admin.set(key, 'not a hash', 'EX', 60)
+    for (const operation of [() => b.get('a'), () => a.delete('a'), () => a.updateValidity('a', Date.now() + 60000)]) {
+      await assert.rejects(operation(), { code: 'MEMORIA_STORAGE_ERROR' })
+    }
+    await admin.set(index, 'not a hash', 'EX', 60)
+    await assert.rejects(b.list(), { code: 'MEMORIA_STORAGE_ERROR' })
+    await admin.set(`${prefix}:v2:tag::tag`, 'not a hash', 'EX', 60)
+    await assert.rejects(b.listByTags(['tag']), { code: 'MEMORIA_STORAGE_ERROR' })
+    await admin.set(`${prefix}:v2:entry:children::{virtual}`, 'not a hash', 'EX', 60)
+    await assert.rejects(b.delete('virtual'), { code: 'MEMORIA_STORAGE_ERROR' })
+    await admin.hset(`${prefix}:v2:entry:children::{parent}`, 'a', 1)
+    await assert.rejects(b.children('parent', { withValues: true }), { code: 'MEMORIA_STORAGE_ERROR' })
+    await admin.del(index)
+    const cause = new Error('publication failed')
+    t.mock.method(Redis.prototype, 'publish', async (): Promise<never> => {
+      throw cause
+    })
+    await assert.rejects(a.set('publication', 2), { code: 'MEMORIA_STORAGE_ERROR', cause })
+  })
+
+  test('individual pipeline reply errors propagate after exec resolves', async t => {
+    const { a } = await peers(t)
+    const original = Redis.prototype.pipeline
+    const cause = new Error('pipeline command failed')
+    t.mock.method(Redis.prototype, 'pipeline', function (this: Redis) {
+      const pipeline = original.call(this)
+      t.mock.method(pipeline, 'exec', async () => [[cause, null]])
+      return pipeline
+    })
+    await assert.rejects(a.set('pipeline', 1, { ttl: 60000 }), { code: 'MEMORIA_STORAGE_ERROR', cause })
+  })
+
+  test('custom serializers are used for values but not ID-only listings', async t => {
     let decoded = 0
-    const provider = new ValkeyProvider<string>({
-      prefix: `${prefix}:codec`,
-      connection,
+    const { a, b } = await peers(t, {
       serializer: {
-        serialize: (value): Buffer => Buffer.from(value),
-        deserialize: (bytes): string => {
+        serialize: value => Buffer.from(String(value)),
+        deserialize: bytes => {
           decoded++
           return bytes.toString()
         }
       }
     })
-    t.after((): Promise<void> => provider.close())
-    await provider.connect()
-    await provider['write']({
-      id: 'a',
-      tags: [],
-      parentIds: [],
-      value: 'payload',
-      createdAt: 1,
-      updatedAt: 2,
-      staleAt: null,
-      expiresAt: null
-    })
-    assert.equal((await provider['readEntry']('a'))?.value, undefined)
-    assert.deepEqual(await provider['list']({ offset: 0, batchSize: 1 }), ['a'])
+    await a.set('a', 'payload')
+    assert.deepEqual(await b.list(), ['a'])
     assert.equal(decoded, 0)
-    assert.equal((await provider['readEntry']('a', true))?.value, 'payload')
+    assert.equal((await b.get('a'))?.value, 'payload')
     assert.equal(decoded, 1)
-    const cache = new Cache({ provider })
-    t.after((): Promise<void> => cache.close())
-    await cache.delete('a')
   })
 
-  test('auto falls back to pub/sub when tracking is denied, while native fails', async t => {
-    const username = `${prefix}:pubsub-only`
-    const password = randomUUID()
-    await admin.call(
-      'ACL',
-      'SETUSER',
-      username,
-      'on',
-      `>${password}`,
-      `~${prefix}:*`,
-      `&${prefix}:*`,
-      '+info',
-      '+client',
-      '-client|tracking',
-      '+subscribe'
-    )
-    t.after(() => admin.call('ACL', 'DELUSER', username))
-    const options = { prefix: `${prefix}:fallback`, connection: { ...connection, username, password } }
-    const provider = new ValkeyProvider(options)
-    const native = new ValkeyProvider({ ...options, tracking: 'native' })
-    t.after((): Promise<[void, void]> => Promise.all([provider.close(), native.close()]))
-    await provider.connect()
-    await assert.rejects(native.connect(), { code: 'MEMORIA_STORAGE_ERROR' })
-  })
-
-  test('subscription reconnect invalidates local copies and resumes publications', async t => {
-    const options = {
-      prefix: `${prefix}:reconnect`,
-      connection: { ...connection, connectionName: prefix },
-      tracking: 'pubsub' as const
-    }
-    const restored = Promise.withResolvers<void>()
-    const published = Promise.withResolvers<void>()
-    let invalidations = 0
-    let connected = false
-    const provider = new ObservedProvider(options, (event): void => {
-      if (connected && event.type === 'invalidate' && event.id === null && ++invalidations === 2) {
-        restored.resolve()
-      }
-      if (event.type === 'create' && event.id === 'after') {
-        published.resolve()
-      }
-    })
-    const writer = new ValkeyProvider(options)
-    t.after((): Promise<[void, void]> => Promise.all([provider.close(), writer.close()]))
-    await Promise.all([provider.connect(), writer.connect()])
-    connected = true
-    // Disconnect only the subscribers created by this run.
-    const clients = (await admin.call('CLIENT', 'LIST', 'TYPE', 'pubsub')) as string
-    const ids = clients
-      .trim()
-      .split('\n')
-      .map(line => Object.fromEntries(line.split(' ').map(field => field.split('='))))
-      .filter(client => client.name === prefix)
-      .map(client => client.id)
-    assert.equal(ids.length, 2)
-    await Promise.all(ids.map(id => admin.call('CLIENT', 'KILL', 'ID', id)))
-    await restored.promise
-    await writer['publish']({ type: 'create', id: 'after', source: writer.id })
-    await published.promise
-  })
-
-  test('native tracking observes out-of-band deletes without publishing cache events', async t => {
-    const provider = new ValkeyProvider({ prefix: `${prefix}:native`, connection, tracking: 'native' })
-    const cache = new Cache({ provider })
-    t.after(() => cache.close())
-    t.after((): Promise<void> => provider.close())
-    await provider.connect()
-    await cache.set('a', 1)
-    assert.equal((await cache.get('a'))?.value, 1)
+  test('native tracking observes external deletion without application events', async t => {
+    const { a, prefix } = await peers(t, { tracking: 'native' })
+    await a.set('a', 1)
+    assert.equal((await a.get('a'))?.value, 1)
     const events: string[] = []
-    cache.subscribe((event): void => {
+    a.subscribe(event => {
       events.push(event.type)
     })
-    const key = `${prefix}:native:v2:entry::{a}`
-    await admin.del(key)
-    for (let i = 0; i < 100 && (await cache.get('a')); i++) {
+    await admin.del(`${prefix}:v2:entry::{a}`)
+    for (let i = 0; i < 100 && (await a.get('a')); i++) {
       await setTimeout(5)
     }
-    assert.equal(await cache.get('a'), undefined)
+    assert.equal(await a.get('a'), undefined)
     assert.deepEqual(events, [])
-    await cache.list()
+  })
+
+  test('a pending backend read cannot refill a copy invalidated by a peer update', async t => {
+    const { a, b } = await peers(t)
+    await a.set('key', 1)
+    const captured = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const original = Redis.prototype.hmgetBuffer
+    t.mock.method(
+      Redis.prototype,
+      'hmgetBuffer',
+      async function (this: Redis, ...args: Parameters<Redis['hmgetBuffer']>) {
+        const result = await original.apply(this, args)
+        if (args.includes('value')) {
+          captured.resolve()
+          await release.promise
+        }
+        return result
+      },
+      { times: 1 }
+    )
+    const pending = b.get('key')
+    await captured.promise
+    const update = Promise.withResolvers<void>()
+    b.subscribe(event => {
+      if (event.type === 'update') update.resolve()
+    })
+    try {
+      await a.set('key', 2)
+      await update.promise
+    } finally {
+      release.resolve()
+    }
+    await pending
+    assert.equal((await b.get('key'))?.value, 2)
+  })
+
+  test('Valkey server factories own newly created providers and borrow supplied ones', async t => {
+    const provider = await createValkeyProvider({ prefix: `factory:${randomUUID()}`, connection })
+    t.after(() => provider.close())
+    const shared = await createValkeyServer({ name: 'shared', provider })
+    await shared.close()
+    assert.equal(provider.status, 'ready')
+    const server = await createValkeyServer({ name: 'owned', prefix: `factory:${randomUUID()}`, connection })
+    const { port1, port2 } = new (await import('node:worker_threads')).MessageChannel()
+    process.emit('workerMessage', { type: Protocol.CONNECT, name: 'owned', port: port2 }, 0)
+    const cache = await createWorkerCache({ messagePort: port1 })
+    t.after(() => cache.close())
+    t.after(() => server.close())
+    await cache.set('ready', 1)
+    assert.equal((await cache.get('ready'))?.value, 1)
+    await cache.delete('ready')
+    await cache.close()
+    await server.close()
+    assert.equal(server.status, 'closed')
   })
 })

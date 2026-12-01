@@ -3,7 +3,7 @@ import { once } from 'node:events'
 import { test } from 'node:test'
 import { setImmediate } from 'node:timers/promises'
 import { MessageChannel } from 'node:worker_threads'
-import { Cache, Provider } from '../src/index.ts'
+import { Cache, Provider, WorkerProvider, createWorkerCache } from '../src/index.ts'
 import { Protocol } from '../src/shared.ts'
 import { isValidName } from '../src/validators.ts'
 
@@ -12,10 +12,10 @@ test('the validators entry point exposes name validation', (): void => {
   assert.equal(isValidName('invalid::name'), false)
 })
 
-test('a local cache supports tag iteration but rejects connect and late subscribers', async (): Promise<void> => {
+test('a local cache supports tag iteration and rejects late subscribers', async (): Promise<void> => {
   const cache = new Cache()
   try {
-    await assert.rejects(cache.connect(), { code: 'MEMORIA_INVALID_OPTIONS' })
+    assert.equal('connect' in cache, false)
     await cache.set('a', 1, { tags: ['tag'] })
     assert.deepEqual(await Array.fromAsync(cache.listByTagsIterator(['tag'])), ['a'])
   } finally {
@@ -23,12 +23,10 @@ test('a local cache supports tag iteration but rejects connect and late subscrib
   }
   assert.throws((): unknown => cache.subscribe((): void => {}), { code: 'MEMORIA_CLOSED' })
   assert.throws((): unknown => cache.onClose((): void => {}), { code: 'MEMORIA_CLOSED' })
-  cache['toggleSubscription'](true)
 })
 
 test('remote subscription waits for readiness before sending a message', async (t): Promise<void> => {
   const { port1, port2 } = new MessageChannel()
-  const cache = new Cache({ messagePort: port1 })
   t.after((): void => {
     port1.close()
     port2.close()
@@ -37,52 +35,43 @@ test('remote subscription waits for readiness before sending a message', async (
   port2.on('message', (message): void => {
     messages.push(message.type)
   })
-  cache.subscribe((): void => {})
+  const connecting = createWorkerCache({ messagePort: port1 })
   await setImmediate()
   assert.deepEqual(messages, [])
-  const subscription = once(port2, 'message')
   port2.postMessage({ type: Protocol.READY })
-  await cache.connect()
+  const cache = await connecting
+  const subscription = once(port2, 'message')
+  cache.subscribe((): void => {})
   await subscription
   assert.deepEqual(messages, [Protocol.SUBSCRIBE])
   await cache.close()
 })
 
-test('a connection hook that fails after readiness resets cache status', async (t): Promise<void> => {
-  const cause = new Error('extension failed')
-  class FailingCache extends Cache {
-    protected override async connectPort (): Promise<void> {
-      await super.connectPort()
-      throw cause
-    }
-  }
-
-  const { port1, port2 } = new MessageChannel()
-  const cache = new FailingCache({ messagePort: port1 })
-  t.after(async (): Promise<void> => {
-    port2.close()
-    await cache.close()
+test('a cache construction failure releases an already connected worker provider', async (t): Promise<void> => {
+  const cause = new Error('close subscription failed')
+  t.mock.method(WorkerProvider.prototype, 'onClose', (): never => {
+    throw cause
   })
+  const { port1, port2 } = new MessageChannel()
+  t.after(() => port2.close())
+  const closed = once(port2, 'close')
   port2.postMessage({ type: Protocol.READY })
-  await assert.rejects(cache.connect(), cause)
-  assert.equal(cache.status, 'initializing')
+  await assert.rejects(createWorkerCache({ messagePort: port1 }), cause)
+  await closed
 })
 
-test('a provider rejects subscribers while initializing and ignores a late timer after close', async (): Promise<void> => {
-  class InitializingProvider extends Provider {
-    constructor () {
-      super()
-      this.lifecycleStatus = 'initializing'
-    }
-  }
-
-  const provider = new InitializingProvider()
+test('a provider rejects subscribers and ignores a late timer after close', async (t): Promise<void> => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1 })
+  const schedule = t.mock.method(globalThis, 'setTimeout')
+  const provider = new Provider()
   const listener = (): void => {}
-  assert.throws((): unknown => provider.subscribe(listener), { code: 'MEMORIA_NOT_INITIALIZED' })
+  await provider.dispatch({ type: Protocol.SET, key: 'entry', value: 1, options: { ttl: 10 } }, 'source')
+  const callback = schedule.mock.calls[0].arguments[0]
   await provider.close()
   assert.throws((): unknown => provider.subscribe(listener), { code: 'MEMORIA_CLOSED' })
-  provider['schedule']()
-  await provider['onExpirationTimer']()
+  await callback()
+  assert.equal(provider.status, 'closed')
+  assert.equal(schedule.mock.callCount(), 1)
 })
 
 test('throwing cache and provider listeners warn without interrupting writes', async (t): Promise<void> => {
