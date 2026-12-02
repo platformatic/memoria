@@ -26,8 +26,8 @@ async function clusterPair (t: TestContext, tracking: 'native' | 'pubsub' = 'nat
   await client.connect()
   const provider = await createValkeyProvider<number>(options)
   const other = await createValkeyProvider<number>(options)
-  const writer = createCache({ provider, ownsProvider: true })
-  const reader = createCache({ provider: other, ownsProvider: true })
+  const writer = createCache({ provider, closeProvider: true })
+  const reader = createCache({ provider: other, closeProvider: true })
   t.after(async () => {
     try {
       await writer.close()
@@ -47,10 +47,6 @@ test('closing a cluster provider drains an accepted write through publication', 
   const { writer, reader, provider } = await clusterPair(t)
   const stored = Promise.withResolvers<void>()
   const release = Promise.withResolvers<void>()
-  const published = Promise.withResolvers<void>()
-  reader.subscribe(event => {
-    if (event.id === 'during-close') published.resolve()
-  })
   const original = Cluster.prototype.publish
   t.mock.method(
     Cluster.prototype,
@@ -71,7 +67,7 @@ test('closing a cluster provider drains an accepted write through publication', 
   } finally {
     release.resolve()
   }
-  await Promise.all([pending, closing, published.promise])
+  await Promise.all([pending, closing])
   assert.equal((await reader.get('during-close'))?.value, 1)
 })
 

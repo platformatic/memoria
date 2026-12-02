@@ -1,17 +1,42 @@
 import assert from 'node:assert/strict'
+import { execFile } from 'node:child_process'
 import { test } from 'node:test'
 import { setImmediate } from 'node:timers/promises'
+import { promisify } from 'node:util'
 import { Redis } from 'iovalkey'
 import { createCache } from '@platformatic/memoria'
 import { createValkeyProvider } from '../src/index.ts'
 import { mockDriver, storedEntry } from './driver.ts'
+
+test('Valkey close listener rejections emit a fatal unhandled error', async () => {
+  const source = new URL('../src/index.ts', import.meta.url).href
+  const driver = new URL('./driver.ts', import.meta.url).href
+  const script = `
+      import { mock } from 'node:test'
+      import { createValkeyProvider } from ${JSON.stringify(source)}
+      import { mockDriver } from ${JSON.stringify(driver)}
+      mockDriver({ mock })
+      const provider = await createValkeyProvider({ prefix: 'cache', tracking: 'pubsub' })
+      provider.onClose(async () => { throw new Error('fatal-valkey-listener') })
+      await provider.close()
+    `
+  await assert.rejects(promisify(execFile)(process.execPath, ['--input-type=module', '-e', script]), (
+    error
+  ): boolean => {
+    assert.ok(error instanceof Error)
+    assert.equal(Reflect.get(error, 'code'), 1)
+    assert.match(Reflect.get(error, 'stderr'), /Unhandled 'error' event/)
+    assert.match(Reflect.get(error, 'stderr'), /fatal-valkey-listener/)
+    return true
+  })
+})
 
 test('native invalidations discard local values only for matching entry keys', async t => {
   const driver = mockDriver(t)
   const key = 'cache:v2:entry::{user:🍐}'
   driver.entries.set(key, storedEntry('user:🍐', 1))
   const provider = await createValkeyProvider({ prefix: 'cache', tracking: 'native' })
-  const cache = createCache({ provider, ownsProvider: true })
+  const cache = createCache({ provider, closeProvider: true })
   t.after(() => cache.close())
   assert.equal((await cache.get('user:🍐'))?.value, 1)
   driver.entries.set(key, storedEntry('user:🍐', 2))
@@ -31,19 +56,21 @@ test('native invalidations discard local values only for matching entry keys', a
   assert.equal((await cache.get('user:🍐'))?.value, 3)
 })
 
-test('classic publications validate payloads, ignore own events and notify listeners', async t => {
+test('classic publications validate payloads and invalidate local copies without an external subscription', async t => {
   const driver = mockDriver(t)
   const provider = await createValkeyProvider({ prefix: 'cache', tracking: 'pubsub' })
-  t.after(() => provider.close())
-  const seen: string[] = []
-  const remove = provider.subscribe(event => {
-    seen.push(event.id)
-  })
+  const cache = createCache({ provider, closeProvider: true })
+  t.after(() => cache.close())
+  assert.equal('subscribe' in provider, false)
+  driver.entries.set('cache:v2:entry::{a}', storedEntry('a', 1))
+  assert.equal((await cache.get('a'))?.value, 1)
+  driver.entries.set('cache:v2:entry::{a}', storedEntry('a', 2))
   const socket = driver.subscribers[0]
   const channel = Buffer.from('cache:v2:events')
   for (const payload of [null, [Buffer.from('x')], Buffer.from('invalid'), Buffer.from('{}')]) {
     socket.emit('messageBuffer', channel, payload)
   }
+  assert.equal((await cache.get('a'))?.value, 1)
   socket.emit(
     'messageBuffer',
     channel,
@@ -54,9 +81,7 @@ test('classic publications validate payloads, ignore own events and notify liste
       })
     )
   )
-  assert.deepEqual(seen, ['a'])
-  remove()
-  await provider.close()
+  assert.equal((await cache.get('a'))?.value, 2)
 })
 
 test('subscription recovery invalidates cached values without a private hook', async t => {
@@ -64,7 +89,7 @@ test('subscription recovery invalidates cached values without a private hook', a
   const key = 'cache:v2:entry::{a}'
   driver.entries.set(key, storedEntry('a', 1))
   const provider = await createValkeyProvider({ prefix: 'cache', tracking: 'pubsub' })
-  const cache = createCache({ provider, ownsProvider: true })
+  const cache = createCache({ provider, closeProvider: true })
   t.after(() => cache.close())
   assert.equal((await cache.get('a'))?.value, 1)
   driver.entries.set(key, storedEntry('a', 2))

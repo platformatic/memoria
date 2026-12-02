@@ -22,7 +22,7 @@ describe('index pagination and orphan cleanup', { timeout: 20000 }, () => {
   async function fixture (t: TestContext): Promise<Fixture> {
     const prefix = `pagination:${randomUUID()}`
     const provider = await createValkeyProvider<number>({ prefix, connection, tracking: 'pubsub' })
-    const cache = createCache({ provider, ownsProvider: true })
+    const cache = createCache({ provider, closeProvider: true })
     t.after(async () => {
       await cache.close()
       const keys = await admin.keys(`${prefix}:v2:*`)

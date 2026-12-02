@@ -21,11 +21,10 @@ const provider: ProviderAPI = {
     }
     return inner.dispatch(operation, source)
   },
-  subscribe: inner.subscribe.bind(inner),
   onClose: inner.onClose.bind(inner),
   close: inner.close.bind(inner)
 }
-const server = await createWorkerServer({ name: 'worker', provider, ownsProvider: true })
+const server = await createWorkerServer({ name: 'worker', provider, closeProvider: true })
 parentPort!.on('message', async (message): Promise<void> => {
   if (message === 'close') {
     await server.close()

@@ -1,17 +1,16 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { Cache, Provider, type Unsubscribe } from '../src/index.ts'
+import { Cache, MemoryProvider, type Unsubscribe } from '../src/index.ts'
 
-test('a failing unsubscribe reports its cause and is not repeated on close', async (t): Promise<void> => {
-  const provider = new Provider()
+test('removing a failing close listener reports its cause and is not repeated on close', async (t): Promise<void> => {
+  const provider = new MemoryProvider()
   t.after((): Promise<void> => provider.close())
   const failure = new Error('unsubscribe failed')
   const unsubscribe = t.mock.fn((): never => {
     throw failure
   })
-  t.mock.method(provider, 'subscribe', (): Unsubscribe => unsubscribe)
+  t.mock.method(provider, 'onClose', (): Unsubscribe => unsubscribe)
   const cache = new Cache({ provider })
-  cache.subscribe((): void => {})
 
   const closing = cache.close()
   assert.equal(cache.close(), closing)
@@ -25,7 +24,7 @@ test('a cache waits for its owned provider and reports an asynchronous cleanup f
   const cause = new Error('provider shutdown failed')
   const started = Promise.withResolvers<void>()
   const deferred = Promise.withResolvers<void>()
-  const closeProvider = t.mock.method(Provider.prototype, 'close', async (): Promise<never> => {
+  const closeProvider = t.mock.method(MemoryProvider.prototype, 'close', async (): Promise<never> => {
     started.resolve()
     await deferred.promise
     throw cause

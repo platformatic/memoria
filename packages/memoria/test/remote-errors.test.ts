@@ -2,17 +2,17 @@ import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { test, type TestContext } from 'node:test'
 import { MessageChannel } from 'node:worker_threads'
-import { Provider, Server, createWorkerCache } from '../src/index.ts'
+import { MemoryProvider, Server, createWorkerCache } from '../src/index.ts'
 import { Protocol } from '../src/shared.ts'
 import { attachPort } from './ports.ts'
 
 interface Host {
   server: Server
-  provider: Provider
+  provider: MemoryProvider
 }
 
 async function host (t: TestContext): Promise<Host> {
-  const provider = new Provider()
+  const provider = new MemoryProvider()
   const server = new Server({ provider })
   t.after(() => server.close())
   t.after(() => provider.close())

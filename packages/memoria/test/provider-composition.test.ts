@@ -58,7 +58,6 @@ test('a structural provider composes with the same cache locally and through a s
       sources.push(source)
       return inner.dispatch(operation, source)
     },
-    subscribe: inner.subscribe.bind(inner),
     onClose: inner.onClose.bind(inner),
     close: inner.close.bind(inner)
   }

@@ -1,10 +1,8 @@
 import {
   MemoriaError,
   Protocol,
-  Provider,
+  MemoryProvider,
   createWorkerServer,
-  type CacheEvent,
-  type CacheListener,
   type ChildrenIteratorOptions,
   type CloseListener,
   type Entry,
@@ -22,6 +20,7 @@ import {
 import { validateEntryNames, validateName, validateTagFilter } from '@platformatic/memoria/validators'
 import type { Cluster, Command, Redis } from 'iovalkey'
 import { randomUUID } from 'node:crypto'
+import { EventEmitter } from 'node:events'
 import { deserialize, serialize } from 'node:v8'
 import {
   childrenKey,
@@ -31,6 +30,7 @@ import {
   entryKey,
   entryPrefix,
   tagKey,
+  type PeerEvent,
   type ValkeyEvent
 } from './protocol.ts'
 import type {
@@ -60,8 +60,7 @@ export class ValkeyProvider<T = unknown> implements ProviderAPI<T> {
   #connected: boolean
   #local: ProviderAPI<Entry<T>>
   #localQueue: Promise<void>
-  #listeners: Set<CacheListener>
-  #closeListeners: Set<CloseListener>
+  #events: EventEmitter
   #closePromise?: Promise<void>
   #closeError?: Error
   #requests: Set<Promise<void>>
@@ -99,13 +98,12 @@ export class ValkeyProvider<T = unknown> implements ProviderAPI<T> {
     this.#id = randomUUID()
     this.#status = 'ready'
     this.#connected = false
-    this.#local = new Provider<Entry<T>>({
+    this.#local = new MemoryProvider<Entry<T>>({
       maxEntries: options.maxEntries,
       expirationResolution: options.expirationResolution
     })
     this.#localQueue = Promise.resolve()
-    this.#listeners = new Set()
-    this.#closeListeners = new Set()
+    this.#events = new EventEmitter({ captureRejections: true })
     this.#requests = new Set()
     this.#prefix = `${options.prefix}:v2:`
     this.#serializer = options.serializer ?? { serialize, deserialize }
@@ -187,19 +185,12 @@ export class ValkeyProvider<T = unknown> implements ProviderAPI<T> {
     return result as ProviderResult<T, O>
   }
 
-  subscribe (listener: CacheListener): Unsubscribe {
-    this.#assertReady()
-    this.#listeners.add(listener)
-    return (): void => {
-      this.#listeners.delete(listener)
-    }
-  }
-
   onClose (listener: CloseListener): Unsubscribe {
     this.#assertReady()
-    this.#closeListeners.add(listener)
+
+    this.#events.on('close', listener)
     return (): void => {
-      this.#closeListeners.delete(listener)
+      this.#events.off('close', listener)
     }
   }
 
@@ -213,10 +204,11 @@ export class ValkeyProvider<T = unknown> implements ProviderAPI<T> {
         })
         .finally((): void => {
           this.#status = 'closed'
-          for (const listener of this.#closeListeners) {
-            this.#invokeListener(listener, this.#closeError)
+          try {
+            this.#events.emit('close', this.#closeError)
+          } finally {
+            this.#events.removeAllListeners()
           }
-          this.#closeListeners.clear()
         })
     }
     return this.#closePromise
@@ -618,14 +610,8 @@ export class ValkeyProvider<T = unknown> implements ProviderAPI<T> {
     }
   }
 
-  async #publish (event: CacheEvent): Promise<void> {
+  async #publish (event: PeerEvent): Promise<void> {
     this.#assertConnected()
-
-    this.#notify(event)
-    /* c8 ignore next 3 - hard to test */
-    if (event.type === 'expire') {
-      return
-    }
 
     try {
       validateName(event.id, 'id')
@@ -749,7 +735,6 @@ export class ValkeyProvider<T = unknown> implements ProviderAPI<T> {
     } finally {
       await this.#localQueue
       await this.#local.close()
-      this.#listeners.clear()
       this.#connected = false
     }
   }
@@ -911,10 +896,6 @@ export class ValkeyProvider<T = unknown> implements ProviderAPI<T> {
 
   #receive (event: ValkeyEvent): void {
     this.#invalidateLocal(event.id).catch((error): void => process.emitWarning(error))
-    // Peer changes are observed locally without republishing them to Valkey.
-    if (event.type !== 'invalidate') {
-      this.#notify(event)
-    }
   }
 
   #invalidateLocal (id: string | null): Promise<void> {
@@ -926,7 +907,7 @@ export class ValkeyProvider<T = unknown> implements ProviderAPI<T> {
     return this.#localOperation(async (): Promise<void> => {
       if (id === null) {
         await this.#local.close()
-        this.#local = new Provider<Entry<T>>({
+        this.#local = new MemoryProvider<Entry<T>>({
           maxEntries: this.#options.maxEntries,
           expirationResolution: this.#options.expirationResolution
         })
@@ -973,20 +954,6 @@ export class ValkeyProvider<T = unknown> implements ProviderAPI<T> {
       (): void => {}
     )
     return result
-  }
-
-  #notify (event: CacheEvent): void {
-    for (const listener of this.#listeners) {
-      this.#invokeListener(listener, event)
-    }
-  }
-
-  async #invokeListener<TEvent> (listener: (event: TEvent) => void | Promise<void>, event: TEvent): Promise<void> {
-    try {
-      await listener(event)
-    } catch (error) {
-      process.emitWarning(error)
-    }
   }
 
   #assertReady (): void {
@@ -1198,7 +1165,7 @@ export async function createValkeyServer<T = unknown> (options: ValkeyServerOpti
 
   const provider = await createValkeyProvider<T>(options)
   try {
-    return await createWorkerServer({ provider, name: options.name, ownsProvider: true })
+    return await createWorkerServer({ provider, name: options.name, closeProvider: true })
   } catch (cause) {
     await provider.close().catch((error): void => process.emitWarning(error))
     throw cause

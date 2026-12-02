@@ -1,16 +1,12 @@
 import type { MessagePort } from 'node:worker_threads'
-import type { SetOptions, TagFilter, Unsubscribe } from './types.ts'
+import type { SetOptions, TagFilter } from './types.ts'
 
 export const kPortClosingListener = Symbol('plt.memoria.portClosingListener')
 export const kPortMessagingListener = Symbol('plt.memoria.portMessagingListener')
-export const kPortUnsubscribe = Symbol('plt.memoria.portUnsubscribe')
 
 export const Protocol = {
   CONNECT: 'plt.memoria.connect',
   READY: 'plt.memoria.ready',
-  SUBSCRIBE: 'plt.memoria.subscribe',
-  UNSUBSCRIBE: 'plt.memoria.unsubscribe',
-  EVENT: 'plt.memoria.event',
   RESPONSE: 'plt.memoria.response',
   ERROR: 'plt.memoria.error',
   GET: 'plt.memoria.get',
@@ -25,7 +21,6 @@ export const Protocol = {
 export interface PortWithListeners extends MessagePort {
   [kPortClosingListener]?: () => void
   [kPortMessagingListener]?: (message: unknown) => void
-  [kPortUnsubscribe]?: Unsubscribe
 }
 
 export class MemoriaError extends Error {

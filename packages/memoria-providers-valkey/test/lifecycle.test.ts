@@ -71,7 +71,6 @@ test('a provider can retry connection setup and rejects operations before readin
   await provider.close()
   await assert.rejects(provider.connect(), { code: 'MEMORIA_CLOSED' })
   await assert.rejects(provider.dispatch({ type: Protocol.GET, key: 'a' }, 'client'), { code: 'MEMORIA_CLOSED' })
-  assert.throws(() => provider.subscribe(() => {}), { code: 'MEMORIA_CLOSED' })
   assert.throws(() => provider.onClose(() => {}), { code: 'MEMORIA_CLOSED' })
 })
 
@@ -93,10 +92,9 @@ test('closing during subscription setup prevents late readiness', async t => {
   assert.equal(provider.status, 'closed')
 })
 
-test('close listeners can unsubscribe and failures do not suppress later listeners', async t => {
+test('close listeners can unsubscribe and synchronous failures stop subsequent notifications', async t => {
   mockDriver(t)
   const provider = await createValkeyProvider({ prefix: 'listeners' })
-  const warn = t.mock.method(process, 'emitWarning', (): void => {})
   const cause = new Error('close listener failed')
   const removed = t.mock.fn()
   provider.onClose(removed)()
@@ -105,10 +103,9 @@ test('close listeners can unsubscribe and failures do not suppress later listene
   })
   const closed = t.mock.fn()
   provider.onClose(closed)
-  await provider.close()
+  await assert.rejects(provider.close(), cause)
   assert.equal(removed.mock.callCount(), 0)
-  assert.deepEqual(closed.mock.calls[0].arguments, [undefined])
-  assert.equal(warn.mock.calls[0].arguments[0], cause)
+  assert.equal(closed.mock.callCount(), 0)
 })
 
 test('cluster refresh invalidates local copies when primaries leave and ignores stale refreshes after close', async t => {

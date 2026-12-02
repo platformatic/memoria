@@ -45,7 +45,6 @@ Examples use JavaScript ES modules. TypeScript declarations are included.
 | `list()`                        | Returns all entry IDs.                                                                                                                                     |
 | `listByTags(tags)`              | Returns IDs matching a tag filter.                                                                                                                         |
 | `children(id)`                  | Returns direct child IDs; add `{ recursive: true }` for all descendants.                                                                                   |
-| `subscribe(listener)`           | Observes changes and returns a function to unsubscribe.                                                                                                    |
 | `close()`                       | Releases the cache's owned resources.                                                                                                                      |
 
 Entries also include their ID, tags, parent IDs, creation and update timestamps, and freshness and expiration deadlines. See the [API reference](docs/reference.md#entries-and-names) for the full entry format.
@@ -141,23 +140,6 @@ for await (const entry of cache.listByTagsIterator(['users'], { withValues: true
 
 Results are ordered by last update, oldest first; recursive child listings order each level separately. Iterators fetch pages on demand and accept `batchSize` and `offset`. Concurrent writes can cause skipped or repeated results.
 
-## Observe changes
-
-```js
-const unsubscribe = cache.subscribe(event => {
-  console.log(event.type, event.id)
-})
-
-await cache.set('user:3', { name: 'Katherine' }) // create
-await cache.delete('user:3') // delete
-
-unsubscribe()
-```
-
-Events include `create`, `update`, `delete`, `updateValidity`, and in-memory `expire` notifications. A rewrite emits deletion events for removed descendants too. Your listener does not need to repeat invalidation.
-
-Listener failures are reported as process warnings without stopping cache operations. Asynchronous listeners are not awaited. See [events](docs/reference.md#events) for delivery guarantees.
-
 ## Share a cache
 
 - **In one thread:** use `createCache()` as shown above. No external service is needed.
@@ -199,7 +181,7 @@ try {
 }
 ```
 
-Workers connected to the same server share entries and change events. Values crossing threads must support structured clone. Closing a worker cache disconnects that client without closing the server's cache.
+Workers connected to the same server share entries. Values crossing threads must support structured clone. Closing a worker cache disconnects that client without closing the server's cache.
 
 Thread-ID connections require Node.js 22.22+ on the 22.x line or 24.6+ on the 24.x line. See the [worker reference](docs/reference.md#providers-and-workers) for supplied message ports and timeout options.
 
@@ -220,7 +202,7 @@ const provider = await createValkeyProvider({
   connection: { host: '127.0.0.1', port: 6379 },
   ttl: 60_000
 })
-const cache = createCache({ provider, ownsProvider: true })
+const cache = createCache({ provider, closeProvider: true })
 
 try {
   await cache.set('user:1', { name: 'Ada' })
@@ -229,7 +211,7 @@ try {
 }
 ```
 
-The cache methods stay the same. Configure storage options such as the default TTL on the provider. `ownsProvider: true` makes closing this cache close the supplied provider too; supplied providers are otherwise borrowed and must be closed separately.
+The cache methods stay the same. Configure storage options such as the default TTL on the provider. `closeProvider: true` makes closing this cache close the supplied provider too; supplied providers are otherwise borrowed and must be closed separately.
 
 For a mixed worker-thread and Valkey/Redis setup, use `createValkeyServer()` to host a Valkey provider in one thread:
 
@@ -274,7 +256,7 @@ Other common codes include `MEMORIA_INVALID_OPTIONS` for invalid input and `MEMO
 
 ## Documentation
 
-- [API reference](docs/reference.md): methods, options, events, errors, lifecycle, workers, and custom providers.
+- [API reference](docs/reference.md): methods, options, errors, lifecycle, workers, and custom providers.
 - [Valkey/Redis](packages/memoria-providers-valkey/README.md): installation, connections, tracking, and backend limitations.
 - [Design](docs/design.md): dependency semantics and implementation decisions.
 - [Development](docs/development.md): building, testing, and coverage.

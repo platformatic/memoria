@@ -50,9 +50,12 @@ describe('standalone Valkey integration through public APIs', { timeout: 20000 }
     const prefix = `memoria-test:${randomUUID()}`
     const options: ValkeyProviderOptions = { prefix, connection, tracking: 'pubsub', ...overrides }
     const writer = await createValkeyProvider(options)
-    const provider = await createValkeyProvider(options)
-    const a = createCache({ provider: writer, ownsProvider: true })
-    const b = createCache({ provider, ownsProvider: true })
+    const provider = await createValkeyProvider({
+      ...options,
+      connection: { ...connection, connectionName: `reader:${prefix}` }
+    })
+    const a = createCache({ provider: writer, closeProvider: true })
+    const b = createCache({ provider, closeProvider: true })
     t.after(async () => {
       await a.close()
       await b.close()
@@ -62,6 +65,27 @@ describe('standalone Valkey integration through public APIs', { timeout: 20000 }
       }
     })
     return { a, b, provider, prefix, index: `${prefix}:v2:entries` }
+  }
+
+  function peerMessage (t: TestContext, prefix: string, id: string): Promise<void> {
+    const received = Promise.withResolvers<void>()
+    const emit = Redis.prototype.emit
+    // Observe the driver's public boundary after the target provider processes its invalidation.
+    t.mock.method(Redis.prototype, 'emit', function (this: Redis, event: string | symbol, ...args: unknown[]): boolean {
+      const result = emit.call(this, event, ...args)
+      if (
+        this.options.connectionName === `reader:${prefix}` &&
+        event === 'messageBuffer' &&
+        Buffer.isBuffer(args[0]) &&
+        args[0].toString() === `${prefix}:v2:events` &&
+        Buffer.isBuffer(args[1]) &&
+        JSON.parse(args[1].toString()).event.id === id
+      ) {
+        received.resolve()
+      }
+      return result
+    })
+    return received.promise
   }
 
   test('factories return ready providers and preserve values across instances', async t => {
@@ -135,26 +159,18 @@ describe('standalone Valkey integration through public APIs', { timeout: 20000 }
       [2, 3]
     )
     assert.deepEqual(await b.listByTags([['one', 'both'], []]), ['c'])
-    const removed = Promise.withResolvers<void>()
-    b.subscribe(event => {
-      if (event.type === 'delete' && event.id === 'a') removed.resolve()
-    })
     await a.delete('a')
-    await removed.promise
     assert.deepEqual(await b.list(), [])
   })
 
   test('rewrites invalidate local copies, descendants and old tag membership', async t => {
-    const { a, b } = await peers(t)
+    const { a, b, prefix } = await peers(t)
     await a.set('tagged', 1, { tags: ['old'] })
     await a.set('child', 2, { parentIds: ['tagged'] })
     const previous = await b.get('tagged')
-    const update = Promise.withResolvers<void>()
-    b.subscribe(event => {
-      if (event.type === 'update' && event.id === 'tagged' && event.source === a.id) update.resolve()
-    })
+    const update = peerMessage(t, prefix, 'tagged')
     await a.set('tagged', 42, { tags: ['new'] })
-    await update.promise
+    await update
     assert.equal((await b.get('tagged'))?.value, 42)
     assert.equal((await b.get('tagged'))?.createdAt, previous?.createdAt)
     assert.equal(await b.get('child'), undefined)
@@ -288,24 +304,19 @@ describe('standalone Valkey integration through public APIs', { timeout: 20000 }
     assert.equal(decoded, 1)
   })
 
-  test('native tracking observes external deletion without application events', async t => {
+  test('native tracking invalidates local copies after external deletion', async t => {
     const { a, prefix } = await peers(t, { tracking: 'native' })
     await a.set('a', 1)
     assert.equal((await a.get('a'))?.value, 1)
-    const events: string[] = []
-    a.subscribe(event => {
-      events.push(event.type)
-    })
     await admin.del(`${prefix}:v2:entry::{a}`)
     for (let i = 0; i < 100 && (await a.get('a')); i++) {
       await setTimeout(5)
     }
     assert.equal(await a.get('a'), undefined)
-    assert.deepEqual(events, [])
   })
 
   test('a pending backend read cannot refill a copy invalidated by a peer update', async t => {
-    const { a, b } = await peers(t)
+    const { a, b, prefix } = await peers(t)
     await a.set('key', 1)
     const captured = Promise.withResolvers<void>()
     const release = Promise.withResolvers<void>()
@@ -325,13 +336,10 @@ describe('standalone Valkey integration through public APIs', { timeout: 20000 }
     )
     const pending = b.get('key')
     await captured.promise
-    const update = Promise.withResolvers<void>()
-    b.subscribe(event => {
-      if (event.type === 'update') update.resolve()
-    })
+    const update = peerMessage(t, prefix, 'key')
     try {
       await a.set('key', 2)
-      await update.promise
+      await update
     } finally {
       release.resolve()
     }

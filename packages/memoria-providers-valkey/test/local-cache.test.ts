@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { deserialize, serialize } from 'node:v8'
-import { createCache, Provider, Protocol, type ProviderOperation } from '@platformatic/memoria'
+import { createCache, MemoryProvider, Protocol, type ProviderOperation } from '@platformatic/memoria'
 import { createValkeyProvider } from '../src/index.ts'
 import { mockDriver, storedEntry } from './driver.ts'
 
@@ -27,7 +27,7 @@ test('an invalidation queued after a backend read prevents its pending local fil
       }
     }
   })
-  const cache = createCache({ provider, ownsProvider: true })
+  const cache = createCache({ provider, closeProvider: true })
   t.after(() => cache.close())
   assert.equal((await cache.get('a'))?.value, 1)
   driver.entries.set(key, storedEntry('a', 2))
@@ -49,7 +49,7 @@ test('entries expiring during deserialization are not retained locally', async t
       }
     }
   })
-  const cache = createCache({ provider, ownsProvider: true })
+  const cache = createCache({ provider, closeProvider: true })
   t.after(() => cache.close())
   assert.equal(await cache.get('a'), undefined)
 })
@@ -60,7 +60,7 @@ test('a clock advance between local and outer deadline checks discards the old c
   const key = 'cache:v2:entry::{a}'
   driver.entries.set(key, { ...storedEntry('a', 1), expiresAt: 1010 })
   const provider = await createValkeyProvider({ prefix: 'cache', tracking: 'pubsub' })
-  const cache = createCache({ provider, ownsProvider: true })
+  const cache = createCache({ provider, closeProvider: true })
   t.after(() => cache.close())
   assert.equal((await cache.get('a'))?.value, 1)
   driver.entries.set(key, storedEntry('a', 2))
@@ -73,12 +73,12 @@ test('local-provider failures other than capacity errors reject the read with th
   const driver = mockDriver(t)
   driver.entries.set('cache:v2:entry::{a}', storedEntry('a', 1))
   const provider = await createValkeyProvider({ prefix: 'cache' })
-  const cache = createCache({ provider, ownsProvider: true })
+  const cache = createCache({ provider, closeProvider: true })
   t.after(() => cache.close())
-  const dispatch = Provider.prototype.dispatch
+  const dispatch = MemoryProvider.prototype.dispatch
   const cause = new Error('local provider failed')
-  t.mock.method(Provider.prototype, 'dispatch', async function (
-    this: Provider,
+  t.mock.method(MemoryProvider.prototype, 'dispatch', async function (
+    this: MemoryProvider,
     operation: ProviderOperation,
     source: string
   ) {

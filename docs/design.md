@@ -10,13 +10,13 @@ The interfaces in [`packages/memoria/src/types.ts`](../packages/memoria/src/type
 
 | Contract         | Responsibility                                                                          |
 | ---------------- | --------------------------------------------------------------------------------------- |
-| `CacheAPI<T>`    | Application-facing reads, writes, listings, iterators, change listeners, and lifecycle. |
-| `ProviderAPI<T>` | Execution of typed cache operations, change listeners, and lifecycle.                   |
+| `CacheAPI<T>`    | Application-facing reads, writes, listings, iterators, and lifecycle. |
+| `ProviderAPI<T>` | Execution of typed cache operations and lifecycle.                   |
 | `ServerAPI`      | Identity, lifecycle status, and shutdown of a running server.                           |
 
 `Cache` implements `CacheAPI` and delegates operations to `ProviderAPI`. It contains no worker identifiers, ports, handshake state, remote request timers, or reconnection policy.
 
-`Provider` implements the contract using in-memory entries and indexes. `WorkerProvider` implements the same contract by forwarding operations to a server. They do not inherit from one another. Backend implementations also implement `ProviderAPI` rather than extending the in-memory provider.
+`MemoryProvider` implements the contract using in-memory entries and indexes. `WorkerProvider` implements the same contract by forwarding operations to a server. They do not inherit from one another. Backend implementations also implement `ProviderAPI` rather than extending the in-memory provider. `WorkerProvider` and its factory live alongside `Server` in `server.ts`, as the client side of that protocol.
 
 The files may group several implementations together. Their contracts, rather than their module locations, define the dependency boundary.
 
@@ -36,7 +36,7 @@ The caller does not perform a second initialization step. Connection-bearing fac
 
 `LifecycleStatus` is `ready`, `closing`, or `closed`. Shutdown changes status to `closing` before rejecting new work. It drains accepted operations, releases owned resources, and finally reports `closed`. Repeated `close()` calls return the same promise.
 
-A provider created internally is always owned. A supplied provider is borrowed unless `ownsProvider: true` transfers shutdown responsibility to the cache or server.
+A provider created internally is always owned. A supplied provider is borrowed unless `closeProvider: true` transfers shutdown responsibility to the cache or server.
 
 ```ts
 import { createCache, createProvider, createWorkerServer } from '@platformatic/memoria'
@@ -117,8 +117,6 @@ The bound is not transactional. A child written concurrently with a changing par
 - Raising a deadline is capped by existing parents and never extends descendants.
 - Changing a missing entry does nothing.
 
-Each entry whose deadline changes produces an `updateValidity` event.
-
 ## Replacement and deletion
 
 Rewriting an existing entry performs these steps:
@@ -155,7 +153,7 @@ The in-memory provider keeps entries, parent and tag indexes, and a deadline hea
 
 A single unreferenced timer targets the next expiration. `expirationResolution` rounds cleanup timing upward so nearby deadlines can share work. A timer removes a bounded batch, then reschedules. Reads still reject expired entries immediately.
 
-Expiration removes each entry independently, with an `expire` event. It does not recursively delete descendants.
+Expiration removes each entry independently. It does not recursively delete descendants.
 
 `maxEntries` limits the number of real entries. Virtual parents do not count. Before rejecting a new ID with `MEMORIA_FULL`, the provider reclaims expired entries. It does not evict live entries to make room.
 
@@ -191,13 +189,13 @@ A factory failure closes the connection resources it acquired. A closed remote c
 
 ### Operations and messages
 
-`ProviderOperation<T>` contains the typed cache operation and its arguments. The provider receives the initiating cache's ID separately as `source`. It must preserve that source when emitting events.
+`ProviderOperation<T>` contains the typed cache operation and its arguments. The provider receives the initiating cache's ID separately as `source`, which backend providers may use in their internal invalidation protocol.
 
-`WorkerProvider` adds correlation IDs and sends operations to the server. The server handles subscription control and otherwise calls `provider.dispatch(operation, source)`. Responses carry their request ID; errors carry their code explicitly because structured clone does not preserve custom error properties.
+`WorkerProvider` adds correlation IDs and sends operations to the server, which calls `provider.dispatch(operation, source)`. Responses carry their request ID; errors carry their code explicitly because structured clone does not preserve custom error properties.
 
 These message handlers and serialization helpers are private. Their existence does not define a supported subclass or custom-operation protocol.
 
-The worker provider references its port while requests are pending, then unreferences it. Idle caches, including subscribed ones, do not keep their thread alive. The server keeps its hosting thread alive until shutdown.
+The worker provider references its port while requests are pending, then unreferences it. Idle caches do not keep their thread alive. The server keeps its hosting thread alive until shutdown.
 
 ### Disconnection and shutdown
 
@@ -207,21 +205,15 @@ A request timeout does not roll back remote work. With no timeout, a healthy but
 
 A server rejects new work while closing, drains accepted operations, closes its ports, and closes an owned provider. Closing a client cache closes its own worker provider, not the server's provider.
 
-## Events
+## Lifecycle notifications
 
-Events describe applied changes, not work that subscribers must repeat. Invalidation and descendant traversal do not depend on listeners being present.
-
-The requesting cache receives its operation's events before its result. Listeners can return promises, but operation completion does not wait for them. Listener throws and rejections are reported as process warnings without interrupting other listeners.
-
-There is no global event order across caches and no exactly-once delivery guarantee across processes.
-
-`source` identifies the initiating cache. Background in-memory cleanup uses the provider's own identity.
+Cache and provider implementations use `EventEmitter` with `captureRejections: true` for `onClose` notifications. Listener promises are not awaited. Listeners must handle their own errors: synchronous throws propagate from emission and stop subsequent listeners. Rejected listener promises emit an unhandled `error` event, which normally terminates the process. Memoria does not install an internal error handler.
 
 ## Composition instead of hooks
 
 An application adapter can depend only on `CacheAPI`. A custom provider or decorator implements `ProviderAPI` and can be passed directly to a cache or server.
 
-A provider decorator delegates standard operations through `dispatch`, forwards change and close subscriptions, and makes ownership explicit. An independently implemented provider must preserve dependency traversal, lifetime bounds, listing semantics, and shutdown behavior.
+A provider decorator delegates standard operations through `dispatch`, forwards close listeners, and makes ownership explicit. An independently implemented provider must preserve dependency traversal, lifetime bounds, listing semantics, and shutdown behavior.
 
 There is no need to override internal read, write, index, expiry, or transport methods. Those are JavaScript-private implementation details.
 
@@ -243,7 +235,7 @@ Memoria is a cache, not a database. Applications must be able to rebuild a missi
 - Rewrites and concurrent changes are not isolated transactions.
 - Listing is not a consistent snapshot.
 - Local values are shared references; remote values are copies.
-- Expiration cleanup and event delivery can be delayed.
+- Expiration cleanup and backend invalidation can be delayed.
 
 Application errors have stable codes. Inspect `error.code`; underlying failures are retained as `cause`. See the [error reference](reference.md#errors).
 

@@ -2,7 +2,7 @@
 
 The provider implements the [core provider contract](../../docs/design.md#public-contracts). Its [README](README.md) documents setup, options, ownership, and errors.
 
-Valkey stores the shared cache. `ValkeyProvider` applies dependency and expiration rules using backend metadata and indexes. An internal in-memory `Provider` holds read-through copies only. There is no storage base class or subclass-hook contract.
+Valkey stores the shared cache. `ValkeyProvider` applies dependency and expiration rules using backend metadata and indexes. An internal `MemoryProvider` holds read-through copies only. There is no storage base class or subclass-hook contract.
 
 ## Expiration without a shared cleanup process
 
@@ -10,10 +10,9 @@ Every shared entry and index reference carries its own expiration. Valkey remove
 
 The core [expiration bound](../../docs/design.md#the-expiration-bound) makes this possible: a descendant never outlives its existing parents, so a parent's expiration does not require recursive deletion.
 
-- Shared expiration produces no Memoria `expire` event.
 - Index fields expire with the entries they reference.
 - Reads check stored deadlines, independently of physical cleanup timing.
-- The internal memory provider can clean up local copies without touching shared data or notifying application listeners.
+- The internal memory provider can clean up local copies without touching shared data.
 
 ## Requirements and connections
 
@@ -137,15 +136,15 @@ Two mechanisms update local copies:
 | Expiration and eviction           | No.                 | Yes.            |
 | Other programs writing entry keys | No.                 | Yes.            |
 
-Classic publication carries the event type, entry ID, initiating source, and publishing provider ID. Receivers ignore their own publications. Peer events invalidate local copies and reach application listeners without repeating traversal or publication.
+Internal publication carries the change type, entry ID, initiating source, and publishing provider ID. Receivers ignore their own publications. Peer messages invalidate local copies without repeating traversal or publication.
 
-Native tracking broadcasts changes under the exact entry prefix. Its notifications contain keys, not cache semantics: the receiver extracts IDs and discards local copies without emitting application events.
+Native tracking broadcasts changes under the exact entry prefix. Its notifications contain keys, not cache semantics: the receiver extracts IDs and discards local copies.
 
 RESP2 tracking redirects to the subscriber's connection ID. Setup enables `CLIENT TRACKING ON BCAST PREFIX … REDIRECT <id>` before subscribing to `__redis__:invalidate`. Reconnection obtains a new ID and restores subscriptions.
 
 Automatic fallback accepts only recognized ACL denials or unsupported `CLIENT`, `CLIENT ID`, or `CLIENT TRACKING` replies. Unexpected server replies and transport errors propagate. If subscribing to invalidations fails, tracking is disabled before considering fallback; a failure to disable tracking rejects setup with its original cause.
 
-Classic cluster messages can reach every primary, so only one active subscriber forwards them. Native notifications remain node-local and are handled on every primary. Mixed native-tracking support across primaries is rejected.
+Classic cluster messages can reach every primary, so only one active subscriber processes them. Native notifications remain node-local and are handled on every primary. Mixed native-tracking support across primaries is rejected.
 
 Subscription loss and recovery invalidate the complete local provider, since classic events may have been missed. Publication is not durable or exactly-once. Without tracking, external writes and eviction can leave a local copy usable until its own expiration.
 

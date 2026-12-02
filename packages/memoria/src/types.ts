@@ -10,20 +10,12 @@ export interface Deadline {
   at: number
 }
 
-export interface CacheEvent {
-  type: 'create' | 'update' | 'updateValidity' | 'delete' | 'expire'
-  id: string
-  source: string
-}
-
 export interface TraversalContext {
   visited: Set<string>
   target: string
   reason: 'delete' | 'replace' | 'expire' | 'limit' | 'children'
   source?: string
 }
-
-export type CacheListener = (event: CacheEvent) => void | Promise<void>
 
 export type CloseListener = (error: Error | undefined) => void | Promise<void>
 
@@ -153,7 +145,6 @@ export interface Message<T = unknown> extends Request<T> {
   result?: unknown
   error?: Error
   code?: string
-  event?: CacheEvent
 }
 
 export interface SerializedMessage {
@@ -171,7 +162,6 @@ export interface ProviderAPI<T = unknown> {
   readonly status: LifecycleStatus
 
   dispatch<O extends ProviderOperation<T>> (operation: O, source: string): Promise<ProviderResult<T, O>>
-  subscribe (listener: CacheListener): Unsubscribe
   onClose (listener: CloseListener): Unsubscribe
   close (): Promise<void>
 }
@@ -197,7 +187,6 @@ export interface CacheAPI<T = unknown> {
     options?: O
   ): AsyncIterableIterator<ListItem<T, O>>
 
-  subscribe (listener: CacheListener): Unsubscribe
   onClose (listener: CloseListener): Unsubscribe
   close (): Promise<void>
 }
@@ -226,13 +215,11 @@ export interface WorkerProviderOptions {
 
 export interface CacheOptions<T = unknown> extends ProviderOptions {
   provider?: ProviderAPI<T>
-  /** Close a supplied provider with the cache. Internally created providers are always owned. */
-  ownsProvider?: boolean
+  closeProvider?: boolean
 }
 
 export interface ServerOptions<T = unknown> {
   provider?: ProviderAPI<T>
-  /** Close a supplied provider with the server. Internally created providers are always owned. */
-  ownsProvider?: boolean
+  closeProvider?: boolean
   name?: string
 }

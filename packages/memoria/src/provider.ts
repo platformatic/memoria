@@ -1,10 +1,8 @@
 import { Heap } from 'mnemonist'
 import { randomUUID } from 'node:crypto'
-import { MessageChannel, postMessageToThread, type MessagePort } from 'node:worker_threads'
+import { EventEmitter } from 'node:events'
 import { MemoriaError, Protocol, validateEntryNames, validateName, validateTagFilter } from './shared.ts'
 import type {
-  CacheEvent,
-  CacheListener,
   ChildrenIteratorOptions,
   CloseListener,
   Deadline,
@@ -18,16 +16,10 @@ import type {
   SetOptions,
   TagFilter,
   TraversalContext,
-  Unsubscribe,
-  Message as WireMessage,
-  WorkerProviderOptions
+  Unsubscribe
 } from './types.ts'
 
 type Index = Map<string, Set<string>>
-
-interface Pending extends PromiseWithResolvers<unknown> {
-  timer?: NodeJS.Timeout
-}
 
 function compare (left: Deadline, right: Deadline): number {
   return left.at - right.at
@@ -72,10 +64,10 @@ export class Deadlines {
   }
 }
 
-export class Provider<T = unknown> implements ProviderAPI<T> {
+export class MemoryProvider<T = unknown> implements ProviderAPI<T> {
   #id: string
   #lifecycleStatus: LifecycleStatus
-  #closeListeners: Set<CloseListener>
+  #events: EventEmitter
   #closeError?: Error
   #closePromise?: Promise<void>
   #requests: Set<Promise<unknown>>
@@ -83,7 +75,6 @@ export class Provider<T = unknown> implements ProviderAPI<T> {
   #entries: Map<string, Entry<T>>
   #parents: Index
   #tags: Index
-  #listeners: Set<CacheListener>
   #timer?: NodeJS.Timeout
   #expirationCallback: () => Promise<void>
   #due: number
@@ -104,8 +95,7 @@ export class Provider<T = unknown> implements ProviderAPI<T> {
     this.#entries = new Map()
     this.#parents = new Map()
     this.#tags = new Map()
-    this.#listeners = new Set()
-    this.#closeListeners = new Set()
+    this.#events = new EventEmitter({ captureRejections: true })
     this.#due = Infinity
     this.#deadlines = new Deadlines()
     this.#expirationCallback = this.#onExpirationTimer.bind(this)
@@ -143,7 +133,7 @@ export class Provider<T = unknown> implements ProviderAPI<T> {
           if (requested !== null && requested < (entry?.expiresAt ?? Infinity)) {
             result = await this.#limitValidity(key, requested, this.#createTraversal(key, 'limit', source))
           } else {
-            result = await this.#extendValidity(key, requested, source)
+            result = await this.#extendValidity(key, requested)
           }
           break
         }
@@ -182,21 +172,12 @@ export class Provider<T = unknown> implements ProviderAPI<T> {
     return result as ProviderResult<T, O>
   }
 
-  subscribe (listener: CacheListener): Unsubscribe {
-    this.#assertReady()
-
-    this.#listeners.add(listener)
-    return (): void => {
-      this.#listeners.delete(listener)
-    }
-  }
-
   onClose (listener: CloseListener): Unsubscribe {
     this.#assertReady()
 
-    this.#closeListeners.add(listener)
+    this.#events.on('close', listener)
     return (): void => {
-      this.#closeListeners.delete(listener)
+      this.#events.off('close', listener)
     }
   }
 
@@ -212,10 +193,11 @@ export class Provider<T = unknown> implements ProviderAPI<T> {
         })
         .finally((): void => {
           this.#lifecycleStatus = 'closed'
-          for (const listener of this.#closeListeners) {
-            this.#invokeListener(listener, this.#closeError)
+          try {
+            this.#events.emit('close', this.#closeError)
+          } finally {
+            this.#events.removeAllListeners()
           }
-          this.#closeListeners.clear()
         })
     }
 
@@ -226,7 +208,6 @@ export class Provider<T = unknown> implements ProviderAPI<T> {
     await Promise.allSettled(this.#requests)
 
     this.#deadlines = new Deadlines()
-    this.#listeners.clear()
     this.#clearLocalEntries()
     this.#tags.clear()
     this.#parents.clear()
@@ -235,12 +216,6 @@ export class Provider<T = unknown> implements ProviderAPI<T> {
   #assertReady (): void {
     if (this.#lifecycleStatus !== 'ready') {
       throw new MemoriaError('The provider is closed.', 'MEMORIA_CLOSED')
-    }
-  }
-
-  async #publish (event: CacheEvent): Promise<void> {
-    for (const listener of this.#listeners) {
-      this.#invokeListener(listener, event)
     }
   }
 
@@ -339,7 +314,6 @@ export class Provider<T = unknown> implements ProviderAPI<T> {
       staleAt: ttl ? now + ttl : null,
       expiresAt
     })
-    await this.#publish({ type: old ? 'update' : 'create', id, source })
 
     // A virtual parent can acquire a finite expiration after its children were written.
     if (!old && expiresAt !== null) {
@@ -370,16 +344,6 @@ export class Provider<T = unknown> implements ProviderAPI<T> {
       return
     }
     await this.#forget(entry)
-
-    // The replacement target gets an update event; only its descendants get delete events.
-    if (context.reason !== 'replace' || context.target !== id) {
-      await this.#publish({
-        type: context.reason === 'expire' ? 'expire' : 'delete',
-        id,
-        /* c8 ignore next - else */
-        source: context.source ?? this.id
-      })
-    }
   }
 
   async #limitValidity (id: string, expiresAt: number, context: TraversalContext): Promise<void> {
@@ -394,21 +358,20 @@ export class Provider<T = unknown> implements ProviderAPI<T> {
       return
     }
 
-    /* c8 ignore next - else */
-    await this.#applyValidity(entry, expiresAt, context.source ?? this.id)
+    this.#applyValidity(entry, expiresAt)
     for (const child of await this.#directChildren(id)) {
       await this.#limitValidity(child, expiresAt, context)
     }
   }
 
-  async #extendValidity (id: string, requested: number | null, source = this.id): Promise<void> {
+  async #extendValidity (id: string, requested: number | null): Promise<void> {
     const entry = await this.#read(id)
     if (!entry) {
       return
     }
     const bound = await this.#bound(entry.parentIds, requested)
     if ((bound ?? Infinity) > (entry.expiresAt ?? Infinity)) {
-      await this.#applyValidity(entry, bound, source)
+      this.#applyValidity(entry, bound)
     }
   }
 
@@ -520,7 +483,7 @@ export class Provider<T = unknown> implements ProviderAPI<T> {
     return [...(this.#parents.get(id) ?? [])]
   }
 
-  async #applyValidity (entry: Entry<T>, expiresAt: number | null, source: string): Promise<void> {
+  #applyValidity (entry: Entry<T>, expiresAt: number | null): void {
     if (this.#entries.has(entry.id)) {
       this.#deadlines.set(entry.id, expiresAt)
       this.#schedule()
@@ -530,7 +493,6 @@ export class Provider<T = unknown> implements ProviderAPI<T> {
     if (local) {
       local.expiresAt = expiresAt
     }
-    await this.#publish({ type: 'updateValidity', id: entry.id, source })
   }
 
   #schedule (): void {
@@ -560,17 +522,12 @@ export class Provider<T = unknown> implements ProviderAPI<T> {
       return
     }
 
-    let finishRequest: Unsubscribe | undefined
+    const finishRequest = this.#createRequest()
     try {
-      finishRequest = this.#createRequest()
       this.#due = Infinity
       await this.#sweep(128)
-    } catch (error) {
-      if (this.#lifecycleStatus === 'ready') {
-        process.emitWarning(error)
-      }
     } finally {
-      finishRequest?.()
+      finishRequest()
     }
   }
 
@@ -603,14 +560,6 @@ export class Provider<T = unknown> implements ProviderAPI<T> {
         options.withValues ? { ...entry, tags: [...entry.tags], parentIds: [...entry.parentIds] } : entry.id)
   }
 
-  async #invokeListener<TEvent> (subscriber: (event: TEvent) => void | Promise<void>, event: TEvent): Promise<void> {
-    try {
-      await subscriber(event)
-    } catch (error) {
-      process.emitWarning(error)
-    }
-  }
-
   #createRequest (): Unsubscribe {
     this.#assertReady()
 
@@ -627,286 +576,6 @@ export class Provider<T = unknown> implements ProviderAPI<T> {
   }
 }
 
-export class WorkerProvider<T = unknown> implements ProviderAPI<T> {
-  #options: WorkerProviderOptions
-  #port: MessagePort
-  #channel?: MessageChannel
-  #status: LifecycleStatus
-  #connected: boolean
-  #ready?: PromiseWithResolvers<void>
-  #closePromise?: Promise<void>
-  #closeError?: Error
-  #listeners: Set<CacheListener>
-  #closeListeners: Set<CloseListener>
-  #pending: Map<number, Pending>
-  #sequence: number
-  #onMessage: (raw: unknown) => void
-  #onClose: () => void
-
-  constructor (options: WorkerProviderOptions) {
-    if ((options.threadId === undefined) === (options.messagePort === undefined)) {
-      throw new MemoriaError('Exactly one of threadId or messagePort is required.', 'MEMORIA_INVALID_OPTIONS')
-    }
-    if (options.name !== undefined && options.threadId === undefined) {
-      throw new MemoriaError('The name option requires threadId.', 'MEMORIA_INVALID_OPTIONS')
-    }
-    for (const key of ['threadId', 'connectTimeout', 'requestTimeout'] as const) {
-      const value = options[key]
-      if (value !== undefined && (!Number.isSafeInteger(value) || value < 0)) {
-        throw new MemoriaError(`The value of ${key} must be a non-negative safe integer.`, 'MEMORIA_INVALID_OPTIONS')
-      }
-    }
-
-    this.#options = { ...options }
-    this.#status = 'ready'
-    this.#connected = false
-    this.#listeners = new Set()
-    this.#closeListeners = new Set()
-    this.#pending = new Map()
-    this.#sequence = 0
-    this.#onMessage = this.#handleMessage.bind(this)
-    this.#onClose = this.#handleClose.bind(this)
-    this.#channel = options.messagePort ? undefined : new MessageChannel()
-    this.#port = options.messagePort ?? this.#channel!.port1
-  }
-
-  get status (): LifecycleStatus {
-    return this.#status
-  }
-
-  async dispatch<O extends ProviderOperation<T>> (operation: O, source: string): Promise<ProviderResult<T, O>> {
-    this.#assertReady()
-
-    const id = ++this.#sequence
-    const pending: Pending = Promise.withResolvers<unknown>()
-    this.#pending.set(id, pending)
-    this.#port.ref()
-
-    try {
-      if (this.#options.requestTimeout !== undefined) {
-        pending.timer = setTimeout(
-          (): void => this.#settle(id, 'reject', new MemoriaError('The request timed out.', 'MEMORIA_TIMEOUT')),
-          this.#options.requestTimeout
-        )
-      }
-      this.#send({ ...operation, id, source })
-    } catch (cause) {
-      this.#settle(id, 'reject', cause)
-    }
-
-    return (await pending.promise) as ProviderResult<T, O>
-  }
-
-  subscribe (listener: CacheListener): Unsubscribe {
-    this.#assertReady()
-
-    if (!this.#listeners.size) {
-      this.#send({ type: Protocol.SUBSCRIBE })
-    }
-    this.#listeners.add(listener)
-
-    let subscribed = true
-    return (): void => {
-      if (!subscribed) {
-        return
-      }
-      subscribed = false
-      this.#listeners.delete(listener)
-      if (!this.#listeners.size && this.#status === 'ready') {
-        this.#send({ type: Protocol.UNSUBSCRIBE })
-      }
-    }
-  }
-
-  onClose (listener: CloseListener): Unsubscribe {
-    this.#assertReady()
-
-    this.#closeListeners.add(listener)
-    return (): void => {
-      this.#closeListeners.delete(listener)
-    }
-  }
-
-  close (): Promise<void> {
-    if (!this.#closePromise) {
-      this.#status = 'closing'
-      this.#closePromise = this.#closeResources()
-        .catch((cause): never => {
-          this.#closeError = new MemoriaError('The worker provider could not be closed.', 'MEMORIA_CLOSE_FAILED', cause)
-          throw this.#closeError
-        })
-        .finally((): void => {
-          this.#status = 'closed'
-          for (const listener of this.#closeListeners) {
-            this.#invokeListener(listener, this.#closeError)
-          }
-          this.#closeListeners.clear()
-        })
-    }
-
-    return this.#closePromise
-  }
-
-  async connect (): Promise<void> {
-    if (this.#channel && !postMessageToThread) {
-      throw new MemoriaError('The function postMessageToThread is unavailable.', 'MEMORIA_CONNECT_FAILED')
-    }
-
-    const ready = Promise.withResolvers<void>()
-    this.#ready = ready
-    const timeout = this.#options.connectTimeout ?? 5000
-    const timer = setTimeout(
-      (): void => ready.reject(new MemoriaError('The connection timed out.', 'MEMORIA_CONNECT_FAILED')),
-      timeout
-    )
-
-    try {
-      this.#port.on('message', this.#onMessage)
-      this.#port.once('close', this.#onClose)
-      if (this.#channel) {
-        postMessageToThread(
-          this.#options.threadId!,
-          { type: Protocol.CONNECT, name: this.#options.name ?? 'default', port: this.#channel.port2 },
-          [this.#channel.port2],
-          timeout
-        ).catch(ready.reject)
-      }
-
-      // Delivery of a port does not mean the requested server accepted the connection.
-      await ready.promise
-      if (this.#status !== 'ready') {
-        throw this.#closeError ?? new MemoriaError('The worker provider is closed.', 'MEMORIA_CLOSED')
-      }
-      this.#connected = true
-      this.#port.unref()
-    } catch (cause) {
-      throw new MemoriaError('The connection failed.', 'MEMORIA_CONNECT_FAILED', cause)
-    } finally {
-      clearTimeout(timer)
-      this.#ready = undefined
-    }
-  }
-
-  #assertReady (): void {
-    if (this.#status !== 'ready') {
-      throw new MemoriaError('The worker provider is closed.', 'MEMORIA_CLOSED')
-    }
-    if (!this.#connected) {
-      throw new MemoriaError('The worker provider is not connected.', 'MEMORIA_NOT_CONNECTED')
-    }
-  }
-
-  async #closeResources (): Promise<void> {
-    // Let accepted requests settle before closing a healthy connection.
-    await Promise.allSettled([...this.#pending.values()].map(pending => pending.promise))
-
-    this.#listeners.clear()
-    this.#port.off('message', this.#onMessage)
-    this.#port.off('close', this.#onClose)
-    this.#port.close()
-    this.#channel?.port2.close()
-    this.#connected = false
-  }
-
-  #handleMessage (raw: unknown): void {
-    if (!raw || typeof raw !== 'object' || !('type' in raw) || typeof raw.type !== 'string') {
-      this.#disconnect(new MemoriaError('The message could not be deserialized.', 'MEMORIA_SERIALIZATION_FAILED'))
-      return
-    }
-
-    const message = raw as WireMessage<T>
-    switch (message.type) {
-      case Protocol.READY:
-        this.#ready?.resolve()
-        break
-      case Protocol.EVENT:
-        if (message.event) {
-          for (const listener of this.#listeners) {
-            this.#invokeListener(listener, message.event)
-          }
-        }
-        break
-      case Protocol.RESPONSE:
-        this.#settle(message.id!, 'resolve', message.result)
-        break
-      case Protocol.ERROR: {
-        const error =
-          message.error ??
-          new MemoriaError('The remote cache request failed.', message.code ?? 'MEMORIA_UNKNOWN_MESSAGE')
-        if (message.code !== undefined) {
-          Object.assign(error, { code: message.code })
-        }
-        this.#settle(message.id!, 'reject', error)
-        break
-      }
-    }
-  }
-
-  #handleClose (): void {
-    if (!this.#connected) {
-      this.#disconnect(
-        new MemoriaError('The port closed before the peer confirmed readiness.', 'MEMORIA_CONNECT_FAILED')
-      )
-      return
-    }
-
-    this.#disconnect(new MemoriaError('The connection was lost.', 'MEMORIA_DISCONNECTED'))
-  }
-
-  #disconnect (error: Error): void {
-    this.#closeError ??= error
-    this.#ready?.reject(error)
-    for (const id of this.#pending.keys()) {
-      this.#settle(id, 'reject', error)
-    }
-    this.close().catch((cause): void => process.emitWarning(cause))
-  }
-
-  #settle (id: number, action: 'resolve' | 'reject', value: unknown): void {
-    const pending = this.#pending.get(id)
-    if (!pending) {
-      return
-    }
-
-    // Retire the request first so a late reply cannot settle another request.
-    clearTimeout(pending.timer)
-    this.#pending.delete(id)
-    if (!this.#pending.size) {
-      this.#port.unref()
-    }
-    pending[action](value)
-  }
-
-  #send (message: WireMessage<T>): void {
-    try {
-      this.#port.postMessage(message)
-    } catch (cause) {
-      throw new MemoriaError('The message could not be sent over the port.', 'MEMORIA_SERIALIZATION_FAILED', cause)
-    }
-  }
-
-  async #invokeListener<TEvent> (listener: (event: TEvent) => void | Promise<void>, event: TEvent): Promise<void> {
-    try {
-      await listener(event)
-    } catch (error) {
-      process.emitWarning(error)
-    }
-  }
-}
-
 export function createProvider<T = unknown> (options?: ProviderOptions): ProviderAPI<T> {
-  return new Provider<T>(options)
-}
-
-export async function createWorkerProvider<T = unknown> (options: WorkerProviderOptions): Promise<ProviderAPI<T>> {
-  const provider = new WorkerProvider<T>(options)
-
-  try {
-    await provider.connect()
-  } catch (cause) {
-    await provider.close().catch((error): void => process.emitWarning(error))
-    throw cause
-  }
-
-  return provider
+  return new MemoryProvider<T>(options)
 }

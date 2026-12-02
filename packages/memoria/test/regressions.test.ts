@@ -8,7 +8,7 @@ import {
   createProvider,
   createWorkerProvider,
   createWorkerCache,
-  Provider,
+  MemoryProvider,
   WorkerProvider,
   Server,
   Protocol,
@@ -17,7 +17,7 @@ import {
   type ProviderResult
 } from '../src/index.ts'
 
-test('duplicate unsubscriptions are harmless for cache and worker provider listeners', async t => {
+test('duplicate removal of close listeners is harmless for caches and worker providers', async t => {
   const { port1, port2 } = new MessageChannel()
   port2.postMessage({ type: Protocol.READY })
   const provider = await createWorkerProvider({ messagePort: port1 })
@@ -25,15 +25,14 @@ test('duplicate unsubscriptions are harmless for cache and worker provider liste
   t.after(() => port2.close())
   t.after(() => provider.close())
   t.after(() => cache.close())
-  const unsubscribe = cache.subscribe(() => {})
-  const direct = provider.subscribe(() => {})
+  const unsubscribe = cache.onClose(() => {})
+  const direct = provider.onClose(() => {})
   unsubscribe()
   unsubscribe()
   direct()
   direct()
   await provider.close()
   await assert.rejects(provider.dispatch({ type: Protocol.GET, key: 'a' }, 'client'), { code: 'MEMORIA_CLOSED' })
-  assert.throws(() => provider.subscribe(() => {}), { code: 'MEMORIA_CLOSED' })
   assert.throws(() => provider.onClose(() => {}), { code: 'MEMORIA_CLOSED' })
 })
 
@@ -67,26 +66,23 @@ test('a provider wraps a failure while releasing its in-memory collections', asy
   assert.equal(provider.status, 'closed')
 })
 
-test('background expiration reports dependency failures and suppresses warnings during shutdown', async t => {
+test('background expiration propagates dependency failures and still finishes its request', async t => {
   for (const closeDuringFailure of [false, true]) {
-    const provider = new Provider({ ttl: 1 })
+    const provider = new MemoryProvider({ ttl: 1 })
     const schedule = t.mock.method(globalThis, 'setTimeout')
     await provider.dispatch({ type: Protocol.SET, key: 'entry', value: 1 }, 'client')
-    const callback = schedule.mock.calls[0].arguments[0]
+    const callback = schedule.mock.calls[0].arguments[0] as () => Promise<void>
     schedule.mock.restore()
     const cause = new Error('clock failed')
-    const warn = t.mock.method(process, 'emitWarning', (): void => {})
     const clock = t.mock.method(Date, 'now', (): never => {
       if (closeDuringFailure) {
         provider.close().catch(assert.fail)
       }
       throw cause
     })
-    await callback()
+    await assert.rejects(callback(), cause)
     clock.mock.restore()
     await provider.close()
-    assert.equal(warn.mock.callCount(), closeDuringFailure ? 0 : 1)
-    warn.mock.restore()
   }
 })
 
@@ -120,23 +116,14 @@ test('closing a worker provider during its readiness event cannot expose a ready
   await provider.close()
 })
 
-test('worker listener failures are warnings, and removing close listeners prevents callbacks', async t => {
+test('removing worker close listeners prevents callbacks', async t => {
   const { port1, port2 } = new MessageChannel()
   t.after(() => port2.close())
   port2.postMessage({ type: Protocol.READY })
   const provider = await createWorkerProvider({ messagePort: port1 })
-  const cause = new Error('worker listener failed')
-  const warn = t.mock.method(process, 'emitWarning', (): void => {})
-  provider.subscribe((): never => {
-    throw cause
-  })
   const removed = t.mock.fn()
   provider.onClose(removed)()
-  const event = once(port1, 'message')
-  port2.postMessage({ type: Protocol.EVENT, event: { type: 'create', id: 'a', source: 'peer' } })
-  await event
   await provider.close()
-  assert.equal(warn.mock.calls[0].arguments[0], cause)
   assert.equal(removed.mock.callCount(), 0)
 })
 
@@ -155,7 +142,6 @@ test('a server ignores requests arriving while an accepted operation is draining
       await release.promise
       return inner.dispatch(operation, source)
     },
-    subscribe: inner.subscribe.bind(inner),
     onClose: inner.onClose.bind(inner),
     close: inner.close.bind(inner)
   }

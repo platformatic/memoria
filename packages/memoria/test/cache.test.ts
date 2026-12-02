@@ -2,8 +2,7 @@ import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { test, type TestContext } from 'node:test'
 import { Worker } from 'node:worker_threads'
-import { Cache, Provider, Server, createWorkerCache, type CacheAPI, type CacheEvent } from '../src/index.ts'
-import { Protocol } from '../src/shared.ts'
+import { Cache, MemoryProvider, Server, createWorkerCache, type CacheAPI } from '../src/index.ts'
 import { attachPort } from './ports.ts'
 
 async function openCache (t: TestContext, mode: string): Promise<CacheAPI<number>> {
@@ -90,68 +89,18 @@ for (const mode of ['local', 'messagePort', 'threadId']) {
     assert.equal(await cache.get('c'), undefined)
   })
 
-  test(`${mode}: rewriting a parent delivers descendant deletes before update`, async t => {
+  test(`${mode}: rewriting a parent invalidates descendants and preserves creation time`, async t => {
     const cache = await openCache(t, mode)
     await cache.set('a', 1, { parentIds: ['b'], tags: ['shared'] })
     await cache.set('b', 2, { parentIds: ['a'] })
     const original = await cache.get('a')
-    const events: CacheEvent[] = []
-    const unsubscribe = cache.subscribe((event): void => {
-      events.push(event)
-    })
     await cache.set('a', 4)
-    unsubscribe()
     await cache.set('unrelated', 0)
-    assert.deepEqual(
-      events.map(e => [e.type, e.id, e.source]),
-      [
-        ['delete', 'b', cache.id],
-        ['update', 'a', cache.id]
-      ]
-    )
+    assert.equal(await cache.get('b'), undefined)
     assert.equal((await cache.get('a'))!.createdAt, original!.createdAt)
     assert.deepEqual(await cache.listByTags(['shared']), [])
   })
 }
-
-test('subscriptions follow their own port through unsubscribe and disconnect', async t => {
-  const provider = new Provider()
-  const server = new Server({ provider })
-  t.after(() => server.close())
-  t.after(() => provider.close())
-
-  const port = attachPort()
-  const other = await createWorkerCache({ messagePort: attachPort() })
-  t.after(() => port.close())
-  t.after(() => other.close())
-  await once(port, 'message')
-  const seen: string[] = []
-  other.subscribe((event): void => {
-    seen.push(event.id)
-  })
-  await other.get('barrier')
-
-  // Each response follows all events for that request on the same port.
-  const types: string[] = []
-  port.on('message', (msg): void => {
-    types.push(msg.type)
-  })
-  port.postMessage({ type: Protocol.SUBSCRIBE })
-  port.postMessage({ type: Protocol.SET, id: 1, key: 'a', source: 'writer', value: 1 })
-  await once(port, 'message')
-  await once(port, 'message')
-  port.postMessage({ type: Protocol.UNSUBSCRIBE })
-  port.postMessage({ type: Protocol.SET, id: 2, key: 'b', source: 'writer', value: 2 })
-  await once(port, 'message')
-  assert.deepEqual(types, [Protocol.EVENT, Protocol.RESPONSE, Protocol.RESPONSE])
-
-  port.postMessage({ type: Protocol.SUBSCRIBE })
-  port.postMessage({ type: Protocol.GET, id: 3, key: 'a', source: 'writer' })
-  await once(port, 'message')
-  port.close()
-  await other.set('c', 3)
-  assert.deepEqual(seen, ['a', 'b', 'c'])
-})
 
 function timedCache (t: TestContext): Cache {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 })
@@ -185,20 +134,14 @@ test('capacity checks reclaim expired entries before rejecting new writes', asyn
   await cache.set('parent', 1)
   await cache.set('child', 2, { ttl: 15 })
   await assert.rejects(cache.set('third', 3), { code: 'MEMORIA_FULL' })
-  const events: CacheEvent[] = []
-  cache.subscribe((event): void => {
-    events.push(event)
-  })
   t.mock.timers.tick(15)
   await cache.set('third', 3)
-  assert.deepEqual(
-    events.filter(e => e.type === 'expire').map(e => e.id),
-    ['child']
-  )
+  assert.equal(await cache.get('child'), undefined)
+  assert.deepEqual(await cache.list({ expired: true }), ['parent', 'third'])
 })
 
 test('remote disconnect closes the cache but leaves the shared provider open', async t => {
-  const provider = new Provider()
+  const provider = new MemoryProvider()
   const server = new Server({ provider })
   t.after(() => provider.close())
   t.after(() => server.close())

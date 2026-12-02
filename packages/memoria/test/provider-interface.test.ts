@@ -2,15 +2,11 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { createProvider } from '../src/provider.ts'
 import { Protocol } from '../src/shared.ts'
-import type { CacheEvent, Entry, ProviderAPI } from '../src/types.ts'
+import type { Entry, ProviderAPI } from '../src/types.ts'
 
 test('a provider implements typed operations and single-page listings', async t => {
   const provider: ProviderAPI<number> = createProvider<number>()
   t.after(() => provider.close())
-  const events: CacheEvent[] = []
-  provider.subscribe((event): void => {
-    events.push(event)
-  })
 
   assert.equal(provider.status, 'ready')
   await provider.dispatch({ type: Protocol.SET, key: 'parent', value: 1 }, 'client')
@@ -25,10 +21,6 @@ test('a provider implements typed operations and single-page listings', async t 
   )
   const entry: Entry<number> | undefined = await provider.dispatch({ type: Protocol.GET, key: 'child' }, 'client')
   assert.equal(entry?.value, 2)
-  assert.deepEqual(
-    events.map(event => event.source),
-    ['client', 'client']
-  )
 
   const entries: Entry<number>[] = await provider.dispatch(
     {
@@ -119,7 +111,6 @@ test('provider close drains accepted operations and notifies listeners once', as
   assert.equal(provider.status, 'closing')
   assert.equal(provider.close(), closing)
   await assert.rejects(provider.dispatch({ type: Protocol.GET, key: 'key' }, 'client'), { code: 'MEMORIA_CLOSED' })
-  assert.throws(() => provider.subscribe(() => {}), { code: 'MEMORIA_CLOSED' })
   assert.throws(() => provider.onClose(() => {}), { code: 'MEMORIA_CLOSED' })
   await pending
   await closing

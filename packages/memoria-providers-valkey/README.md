@@ -11,7 +11,7 @@ import { createCache } from '@platformatic/memoria'
 import { createValkeyProvider } from '@platformatic/memoria-providers-valkey'
 
 const provider = await createValkeyProvider({ prefix: 'responses' })
-const cache = createCache({ provider, ownsProvider: true })
+const cache = createCache({ provider, closeProvider: true })
 try {
   await cache.set('user:1', { name: 'Ada' })
 } finally {
@@ -88,9 +88,9 @@ Use `prefix`, not the driver's `keyPrefix`. For a cluster, pass `nodes` and opti
 
 The package exports `ValkeyProviderOptions`, `ValkeyServerOptions`, `Serializer`, and `Tracking` types. Custom application behavior should compose `CacheAPI` or `ProviderAPI`; there are no subclass extension hooks.
 
-## Tracking and events
+## Tracking and invalidation
 
-Classic publish/subscribe is always active and propagates Memoria change events. Native tracking supplies additional invalidations of local copies:
+Internal publish/subscribe is always active and invalidates local copies after changes by peer providers. Native tracking supplies additional invalidations:
 
 - `'auto'` attempts native tracking and falls back to classic publication only for recognized ACL denials or unsupported `CLIENT`, `CLIENT ID`, or `CLIENT TRACKING` replies. Other setup errors and failures to disable tracking propagate.
 - `'native'` requires tracking setup to succeed.
@@ -104,7 +104,7 @@ A tracking signal removes local copies without generating a cache event or delet
 
 Subscription loss and recovery discard local copies because events may have been missed. Pub/sub-only mode does not observe writes by other programs or eviction; a local copy can remain until its own expiration. Native tracking does not make reads transactional.
 
-Valkey expiration does not produce a Memoria `expire` event. Local cleanup of read-through copies also does not produce application events.
+Valkey expiration and local cleanup discard expired entries without an application notification API.
 
 ## Consistency and serialization
 

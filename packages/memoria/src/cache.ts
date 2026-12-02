@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto'
-import { createWorkerProvider, Provider } from './provider.ts'
+import { EventEmitter } from 'node:events'
+import { MemoryProvider } from './provider.ts'
+import { createWorkerProvider } from './server.ts'
 import { MemoriaError, Protocol } from './shared.ts'
 import type {
   CacheAPI,
-  CacheListener,
   CacheOptions,
   ChildrenIteratorOptions,
   ChildrenOptions,
@@ -25,13 +26,11 @@ import type {
 export class Cache<T = unknown> implements CacheAPI<T> {
   #id: string
   #provider: ProviderAPI<T>
-  #ownsProvider: boolean
+  #closeProvider: boolean
   #status: LifecycleStatus
   #closePromise?: Promise<void>
   #closeError?: Error
-  #changeSubscribers: Set<CacheListener>
-  #closeSubscribers: Set<CloseListener>
-  #unsubscribe?: Unsubscribe
+  #events: EventEmitter
   #unsubscribeClose?: Unsubscribe
   #requests: Set<Promise<unknown>>
 
@@ -49,15 +48,14 @@ export class Cache<T = unknown> implements CacheAPI<T> {
     }
 
     this.#id = randomUUID()
-    this.#provider = options.provider ?? new Provider<T>(options)
-    this.#ownsProvider = options.provider === undefined || options.ownsProvider === true
+    this.#provider = options.provider ?? new MemoryProvider<T>(options)
+    this.#closeProvider = options.provider === undefined || options.closeProvider === true
     this.#status = 'ready'
     this.#requests = new Set()
-    this.#changeSubscribers = new Set()
-    this.#closeSubscribers = new Set()
-    this.#unsubscribeClose = this.#provider.onClose((error): void => {
+    this.#events = new EventEmitter({ captureRejections: true })
+    this.#unsubscribeClose = this.#provider.onClose((error): Promise<void> => {
       this.#closeError ??= error
-      this.close().catch((cause): void => process.emitWarning(cause))
+      return this.close()
     })
   }
 
@@ -74,11 +72,11 @@ export class Cache<T = unknown> implements CacheAPI<T> {
       this.#status = 'closing'
       this.#closePromise = this.#closeResources().finally((): void => {
         this.#status = 'closed'
-        for (const listener of this.#closeSubscribers) {
-          this.#invokeListener(listener, this.#closeError)
+        try {
+          this.#events.emit('close', this.#closeError)
+        } finally {
+          this.#events.removeAllListeners()
         }
-
-        this.#closeSubscribers.clear()
       })
     }
 
@@ -165,39 +163,12 @@ export class Cache<T = unknown> implements CacheAPI<T> {
     )
   }
 
-  subscribe (listener: CacheListener): Unsubscribe {
-    this.#assertReady()
-
-    if (!this.#unsubscribe) {
-      this.#unsubscribe = this.#provider.subscribe((event): void => {
-        for (const subscriber of this.#changeSubscribers) {
-          this.#invokeListener(subscriber, event)
-        }
-      })
-    }
-    this.#changeSubscribers.add(listener)
-
-    let subscribed = true
-    return (): void => {
-      if (!subscribed) {
-        return
-      }
-      subscribed = false
-      this.#changeSubscribers.delete(listener)
-      if (!this.#changeSubscribers.size) {
-        const unsubscribe = this.#unsubscribe
-        this.#unsubscribe = undefined
-        unsubscribe?.()
-      }
-    }
-  }
-
   onClose (listener: CloseListener): Unsubscribe {
     this.#assertReady()
 
-    this.#closeSubscribers.add(listener)
+    this.#events.on('close', listener)
     return (): void => {
-      this.#closeSubscribers.delete(listener)
+      this.#events.off('close', listener)
     }
   }
 
@@ -208,24 +179,16 @@ export class Cache<T = unknown> implements CacheAPI<T> {
   }
 
   async #closeResources (): Promise<void> {
-    // Let accepted operations finish before releasing subscriptions and owned resources.
+    // Let accepted operations finish before releasing the close listener and owned resources.
     await Promise.allSettled(this.#requests)
 
     try {
       try {
-        this.#changeSubscribers.clear()
-        const unsubscribe = this.#unsubscribe
-        this.#unsubscribe = undefined
         const unsubscribeClose = this.#unsubscribeClose
         this.#unsubscribeClose = undefined
-
-        try {
-          unsubscribe?.()
-        } finally {
-          unsubscribeClose?.()
-        }
+        unsubscribeClose?.()
       } finally {
-        if (this.#ownsProvider) {
+        if (this.#closeProvider) {
           await this.#provider.close()
         }
       }
@@ -273,14 +236,6 @@ export class Cache<T = unknown> implements CacheAPI<T> {
       offset += items.length
     }
   }
-
-  async #invokeListener<TEvent> (subscriber: (event: TEvent) => void | Promise<void>, event: TEvent): Promise<void> {
-    try {
-      await subscriber(event)
-    } catch (error) {
-      process.emitWarning(error)
-    }
-  }
 }
 
 export function createCache<T = unknown> (options?: CacheOptions<T>): CacheAPI<T> {
@@ -291,9 +246,19 @@ export async function createWorkerCache<T = unknown> (options: WorkerProviderOpt
   const provider = await createWorkerProvider<T>(options)
 
   try {
-    return new Cache<T>({ provider, ownsProvider: true })
+    return new Cache<T>({ provider, closeProvider: true })
   } catch (cause) {
-    await provider.close().catch((error): void => process.emitWarning(error))
+    try {
+      await provider.close()
+    } catch (error) {
+      throw Object.assign(
+        new AggregateError(
+          [cause, error],
+          'The worker cache could not be created and its provider could not be closed.'
+        ),
+        { code: 'MEMORIA_INITIALIZATION_FAILED' }
+      )
+    }
     throw cause
   }
 }

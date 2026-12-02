@@ -15,7 +15,7 @@ The package is ESM with TypeScript declarations. Application code uses `CacheAPI
 
 `Cache` itself has no thread ID, port, handshake, or transport timeout. The worker factory connects a `WorkerProvider` and passes it to the same cache implementation.
 
-`CacheOptions` accepts a supplied `provider` and `ownsProvider`, or the in-memory provider options described below. Provider defaults such as `ttl` cannot be combined with a supplied provider: configure those on the provider itself.
+`CacheOptions` accepts a supplied `provider` and `closeProvider`, or the in-memory provider options described below. Provider defaults such as `ttl` cannot be combined with a supplied provider: configure those on the provider itself.
 
 ### Entries and names
 
@@ -82,21 +82,6 @@ for await (const entry of cache.listByTagsIterator(['public', ['user', 'profile'
 
 Results are ordered by `updatedAt`, oldest first. Recursive children are ordered within each level. Iterators fetch pages on demand without a provider-side cursor. Concurrent writes can cause skipped or repeated results. A rewrite is not atomic, and concurrent modifications are not isolated.
 
-### Events
-
-`subscribe(listener: CacheListener): Unsubscribe` observes cache changes, including this cache's own. Call the returned zero-argument function to unsubscribe.
-
-| `CacheEvent.type`   | Meaning                                                                                                                              |
-| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `create` / `update` | A new entry was written / an existing entry was replaced. A rewrite emits `delete` for descendants but only `update` for its own ID. |
-| `delete`            | This entry was explicitly or recursively removed.                                                                                    |
-| `updateValidity`    | This entry's expiration actually changed.                                                                                            |
-| `expire`            | The in-memory provider physically removed an expired entry.                                                                          |
-
-`CacheListener` receives `{ type, id, source }`. `id` identifies the entry; `source` identifies the initiating cache, or the provider for background expiration. The requesting cache receives an operation's events before its promise resolves, but asynchronous listener completion is not awaited. There is no global event order across caches.
-
-Listeners need not repeat invalidation. Synchronous throws and rejected listener promises are reported with `process.emitWarning()` without stopping other listeners.
-
 ## Lifecycle and ownership
 
 Factories return ready instances. Use `await` for factories that establish connections or start a server; do not make a separate lifecycle call afterward.
@@ -108,13 +93,15 @@ Factories return ready instances. Use `await` for factories that establish conne
 | `close(): Promise<void>` | Rejects new operations, drains accepted work, and releases owned resources. Repeated calls share a promise. A closed instance cannot be reopened.                                      |
 | `onClose(listener)`      | Available on `CacheAPI` and `ProviderAPI`. Returns an unsubscribe function. The listener runs after closure, receiving `undefined` on success or an error on failure or disconnection. |
 
-A cache or server always owns a provider it creates internally. A supplied provider is borrowed by default. Set `ownsProvider: true` to transfer its shutdown responsibility:
+Close listeners must handle their own errors. Notifications use `EventEmitter` with `captureRejections: true`, without an internal `error` handler. Synchronous throws propagate from emission and stop subsequent listeners. Rejected listener promises emit an unhandled `error` event, which normally terminates the Node.js process. Listener promises are not awaited.
+
+A cache or server always owns a provider it creates internally. A supplied provider is borrowed by default. Set `closeProvider: true` to transfer its shutdown responsibility:
 
 ```ts
 import { createCache, createProvider } from '@platformatic/memoria'
 
 const provider = createProvider({ maxEntries: 1000 })
-const cache = createCache({ provider, ownsProvider: true })
+const cache = createCache({ provider, closeProvider: true })
 await cache.close() // Also closes provider.
 ```
 
@@ -124,7 +111,7 @@ When sharing a borrowed provider, close the caches and server before closing the
 
 ## Providers and workers
 
-`createProvider<T>(options?: ProviderOptions)` returns a ready in-memory `ProviderAPI<T>`.
+`createProvider<T>(options?: ProviderOptions)` returns a ready in-memory `ProviderAPI<T>`, implemented by `MemoryProvider<T>`. `ProviderAPI` retains the same naming convention as `CacheAPI` and `ServerAPI`.
 
 | Provider option        | Default   | Meaning                                                                         |
 | ---------------------- | --------- | ------------------------------------------------------------------------------- |
@@ -135,7 +122,7 @@ When sharing a borrowed provider, close the caches and server before closing the
 
 All numeric provider options accept non-negative safe integers.
 
-`await createWorkerServer<T>(options?: ServerOptions<T>)` starts a server in the calling thread and returns `ServerAPI`. It uses a new in-memory provider by default. Pass `{ provider }` to expose an existing ready provider, and `ownsProvider: true` only if the server should close it.
+`await createWorkerServer<T>(options?: ServerOptions<T>)` starts a server in the calling thread and returns `ServerAPI`. It uses a new in-memory provider by default. Pass `{ provider }` to expose an existing ready provider, and `closeProvider: true` only if the server should close it.
 
 ```ts
 // In the host thread:
@@ -166,7 +153,7 @@ For lower-level composition, `await createWorkerProvider<T>(options)` returns a 
 
 A failed handshake rejects the factory and releases its resources. An unexpected disconnect rejects pending requests with `MEMORIA_DISCONNECTED` and closes the cache. A timed-out operation may still have changed data. There is no automatic discovery, worker creation, reconnection, or retry by these factories.
 
-The server keeps its host thread alive until closed. An in-memory provider timer or idle remote cache, even with subscribers, does not keep its thread alive.
+The server keeps its host thread alive until closed. An in-memory provider timer or idle remote cache does not keep its thread alive.
 
 ## Custom providers
 
@@ -175,14 +162,13 @@ Implement `ProviderAPI<T>` or wrap an existing implementation. Pass it to `creat
 | Member                        | Responsibility                                                                                                                       |
 | ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | `status`                      | Report the provider's lifecycle state. A supplied provider must already be ready.                                                    |
-| `dispatch(operation, source)` | Execute a typed `ProviderOperation<T>` and return its corresponding `ProviderResult<T, O>`. Preserve the source in generated events. |
-| `subscribe(listener)`         | Observe applied changes; return an unsubscribe function.                                                                             |
+| `dispatch(operation, source)` | Execute a typed `ProviderOperation<T>` and return its corresponding `ProviderResult<T, O>`. The source identifies the initiating cache. |
 | `onClose(listener)`           | Observe completed shutdown; return an unsubscribe function.                                                                          |
 | `close()`                     | Reject new operations, drain accepted work, and close owned resources once.                                                          |
 
 `ProviderOperation` covers get, set, delete, validity changes, and the three listing operations. Operation discriminants use `Protocol` constants. Listing operations receive explicit `offset` and `limit`; each dispatch returns one page. `Cache` builds iterators from these pages.
 
-Compose application-specific adapters around `CacheAPI` for additional application methods. A provider wrapper can intercept standard operations and delegate the rest through `dispatch()`. It must preserve cache semantics, event delivery, and ownership.
+Compose application-specific adapters around `CacheAPI` for additional application methods. A provider wrapper can intercept standard operations and delegate the rest through `dispatch()`. It must preserve cache semantics, lifecycle notifications, and ownership.
 
 There are no subclass extension hooks. Traversal, local indexing, cleanup, serialization, and transport handlers are private implementation details. The current operation union does not define a custom-request extension mechanism.
 
@@ -201,7 +187,7 @@ Check `error.code` rather than matching message text or relying on `instanceof` 
 | `MEMORIA_INVALID_OPTIONS`       | Invalid name, duration, pagination argument, or option combination.                            |
 | `MEMORIA_NOT_CONNECTED`         | A lower-level connection-bearing provider was used before it was ready. Use the async factory. |
 | `MEMORIA_CLOSED`                | Operation during or after closure.                                                             |
-| `MEMORIA_INITIALIZATION_FAILED` | Server setup failed.                                                                           |
+| `MEMORIA_INITIALIZATION_FAILED` | Server setup failed, or worker-cache construction and its cleanup both failed.                 |
 | `MEMORIA_CONNECT_FAILED`        | Could not connect to a server or confirm readiness before the deadline.                        |
 | `MEMORIA_DISCONNECTED`          | The connection closed while in use.                                                            |
 | `MEMORIA_TIMEOUT`               | No reply before the request deadline. The operation is not rolled back.                        |
@@ -211,3 +197,5 @@ Check `error.code` rather than matching message text or relying on `instanceof` 
 | `MEMORIA_CLOSE_FAILED`          | Resource cleanup failed; inspect `cause`.                                                      |
 
 Backend-specific errors are documented by the provider package.
+
+If `createWorkerCache()` fails to construct a cache, it closes the connected provider and rethrows the original error. If cleanup also fails, it rejects with an `AggregateError` carrying `code: 'MEMORIA_INITIALIZATION_FAILED'`. Its `errors` array contains the construction error first and the cleanup error second.

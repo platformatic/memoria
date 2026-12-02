@@ -1,8 +1,9 @@
-import type { CacheEvent } from '@platformatic/memoria'
 import { isValidName } from '@platformatic/memoria/validators'
 
-interface PeerEvent extends CacheEvent {
-  type: Exclude<CacheEvent['type'], 'expire'>
+export interface PeerEvent {
+  type: 'create' | 'update' | 'delete' | 'updateValidity'
+  id: string
+  source: string
 }
 
 interface Invalidation {
@@ -37,7 +38,7 @@ export function entryId (namespace: string, key: string): string | undefined {
   return isValidName(id) ? id : undefined
 }
 
-export function encodeEvent (sender: string, event: CacheEvent): string {
+export function encodeEvent (sender: string, event: PeerEvent): string {
   return JSON.stringify({ sender, event })
 }
 

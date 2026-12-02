@@ -1,17 +1,16 @@
 import assert from 'node:assert/strict'
 import { test, type TestContext } from 'node:test'
-import { setImmediate } from 'node:timers/promises'
-import { Cache, Provider, WorkerProvider, createProvider, type CacheEvent } from '../src/index.ts'
+import { Cache, MemoryProvider, WorkerProvider, createProvider } from '../src/index.ts'
 import { MessageChannel } from 'node:worker_threads'
 import { Protocol } from '../src/shared.ts'
 
 interface LocalCache {
-  provider: Provider
+  provider: MemoryProvider
   cache: Cache
 }
 
 function local (t: TestContext): LocalCache {
-  const provider = new Provider()
+  const provider = new MemoryProvider()
   const cache = new Cache({ provider })
   t.after(() => cache.close())
   t.after(() => provider.close())
@@ -32,7 +31,7 @@ test('createProvider returns a ready provider with the requested options', async
     await provider.close()
   })
 
-  assert.ok(provider instanceof Provider)
+  assert.ok(provider instanceof MemoryProvider)
   assert.equal(provider.status, 'ready')
   await cache.set('first', 1)
   assert.equal((await cache.get('first'))?.value, 1)
@@ -51,7 +50,7 @@ test('a remote cache rejects requests before connecting', async (t): Promise<voi
 })
 
 test('closing a local cache releases its owned provider exactly once', async (t): Promise<void> => {
-  const close = t.mock.method(Provider.prototype, 'close')
+  const close = t.mock.method(MemoryProvider.prototype, 'close')
   const cache = new Cache()
   const closing = cache.close()
   assert.equal(cache.close(), closing)
@@ -59,23 +58,17 @@ test('closing a local cache releases its owned provider exactly once', async (t)
   assert.equal(close.mock.callCount(), 1)
 })
 
-test('a failing close listener warns without interrupting other notifications', async t => {
-  const provider = new Provider()
+test('a synchronous close listener failure rejects closure and stops subsequent notifications', async t => {
+  const provider = new MemoryProvider()
   const cause = new Error('close listener failed')
-  const warn = t.mock.method(process, 'emitWarning', (): void => {})
   const closed = t.mock.fn()
   provider.onClose((): never => {
     throw cause
   })
   provider.onClose(closed)
-  await provider.close()
+  await assert.rejects(provider.close(), cause)
   assert.equal(provider.status, 'closed')
-  assert.equal(closed.mock.callCount(), 1)
-  assert.deepEqual(closed.mock.calls[0].arguments, [undefined])
-  assert.deepEqual(
-    warn.mock.calls.map(call => call.arguments),
-    [[cause]]
-  )
+  assert.equal(closed.mock.callCount(), 0)
 })
 
 test('invalid TTL rejects a rewrite without changing its previous value', async t => {
@@ -102,22 +95,14 @@ test('changing a parent deadline cannot lengthen a shorter-lived child', async t
   assert.equal((await cache.get('c'))?.expiresAt, previous!.expiresAt)
 })
 
-test('dispatched validity and deletion events preserve the source identity', async t => {
+test('dispatched validity and deletion operations update the stored entry', async t => {
   const { cache, provider } = local(t)
   await cache.set('a', 1)
-  const events: CacheEvent[] = []
-  cache.subscribe((event): void => {
-    events.push(event)
-  })
-  await provider.dispatch({ type: Protocol.UPDATE_VALIDITY, key: 'a', expiresAt: Date.now() + 60000 }, 'source')
+  const expiresAt = Date.now() + 60000
+  await provider.dispatch({ type: Protocol.UPDATE_VALIDITY, key: 'a', expiresAt }, 'source')
+  assert.equal((await cache.get('a'))?.expiresAt, expiresAt)
   await provider.dispatch({ type: Protocol.DELETE, key: 'a' }, 'source')
-  assert.deepEqual(
-    events.map(e => [e.type, e.source]),
-    [
-      ['updateValidity', 'source'],
-      ['delete', 'source']
-    ]
-  )
+  assert.equal(await cache.get('a'), undefined)
 })
 
 test('rewriting an entry removes superseded tag and parent references', async t => {
@@ -129,34 +114,11 @@ test('rewriting an entry removes superseded tag and parent references', async t 
   assert.equal((await cache.children('after', { withValues: true }))[0].value, 1)
 })
 
-test('extending a persistent entry to infinity emits no change', async t => {
+test('extending a persistent entry to infinity preserves its validity', async t => {
   const { cache } = local(t)
   await cache.set('a', 1)
-  const listener = t.mock.fn()
-  cache.subscribe(listener)
   await cache.updateValidity('a', null)
   assert.equal((await cache.get('a'))?.expiresAt, null)
-  assert.equal(listener.mock.callCount(), 0)
-})
-
-test('failing expiry listeners warn without interrupting cleanup', async t => {
-  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1 })
-  const { cache, provider } = local(t)
-  const cause = new Error('expiry listener failed')
-  provider.subscribe((event): void => {
-    if (event.type === 'expire') {
-      throw cause
-    }
-  })
-  const warn = t.mock.method(process, 'emitWarning', () => {})
-  await cache.set('a', 1, { ttl: 10 })
-  t.mock.timers.tick(10)
-  await setImmediate()
-  assert.deepEqual(
-    warn.mock.calls.map(call => call.arguments),
-    [[cause]]
-  )
-  assert.deepEqual(await cache.list({ expired: true }), [])
 })
 
 for (const options of [{ offset: -1 }, { batchSize: 0 }]) {

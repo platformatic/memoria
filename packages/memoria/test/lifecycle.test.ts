@@ -2,12 +2,12 @@ import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { setImmediate } from 'node:timers/promises'
 import { MessageChannel } from 'node:worker_threads'
-import { Cache, Provider, Server, createWorkerCache, type CacheEvent } from '../src/index.ts'
+import { Cache, MemoryProvider, Server, createWorkerCache } from '../src/index.ts'
 import type { ProviderOperation, ProviderResult } from '../src/types.ts'
 import { Protocol } from '../src/shared.ts'
 import { attachPort } from './ports.ts'
 
-class GateProvider extends Provider {
+class GateProvider extends MemoryProvider {
   started: PromiseWithResolvers<void>
   release: PromiseWithResolvers<void>
 
@@ -113,33 +113,21 @@ test('a remote cache transitions to ready and notifies voluntary close once', as
   )
 })
 
-test('renewal reschedules cleanup and each expired entry emits its own event', async t => {
+test('renewal reschedules cleanup and expires each entry independently', async t => {
   t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1000 })
   const cache = new Cache()
   t.after(() => cache.close())
-  const events: CacheEvent[] = []
-  cache.subscribe((event): void => {
-    events.push(event)
-  })
   await cache.set('late', 1, { ttl: 200 })
   await cache.set('early', 2, { ttl: 50 })
   await cache.set('middle', 3, { ttl: 100 })
   await cache.set('child', 4, { parentIds: ['early'] })
   await cache.updateValidity('early', 1300)
   await cache.delete('middle')
-  events.length = 0
-  for (const delta of [50, 150, 100]) {
+  const remaining = [['late', 'early'], ['early'], []]
+  for (const [index, delta] of [50, 150, 100].entries()) {
     t.mock.timers.tick(delta)
     await setImmediate()
+    assert.deepEqual(await cache.list({ expired: true }), remaining[index])
   }
-  assert.deepEqual(
-    events.map(e => [e.type, e.id]),
-    [
-      ['expire', 'child'],
-      ['expire', 'late'],
-      ['expire', 'early']
-    ]
-  )
-  assert.ok(events.every(e => e.source !== cache.id))
   assert.deepEqual(await cache.list({ expired: true }), [])
 })

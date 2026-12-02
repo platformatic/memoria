@@ -2,10 +2,10 @@ import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { test } from 'node:test'
 import { Worker } from 'node:worker_threads'
-import { Provider, Server, createWorkerCache, createWorkerServer, type CacheEvent } from '../src/index.ts'
+import { MemoryProvider, Server, createWorkerCache, createWorkerServer } from '../src/index.ts'
 
 test('a server factory returns a ready server and closes its default provider once', async t => {
-  const closeProvider = t.mock.method(Provider.prototype, 'close')
+  const closeProvider = t.mock.method(MemoryProvider.prototype, 'close')
   const server = await createWorkerServer()
   assert.equal(server.status, 'ready')
   assert.match(server.id, /^[\da-f-]{36}$/)
@@ -17,15 +17,15 @@ test('a server factory returns a ready server and closes its default provider on
 })
 
 test('server construction rejects closed providers', async () => {
-  const provider = new Provider()
+  const provider = new MemoryProvider()
   await provider.close()
   assert.throws(() => new Server({ provider }), { code: 'MEMORIA_CLOSED' })
 })
 
-for (const ownsProvider of [false, true]) {
-  test(`server startup cleans up a failed listener registration (owned: ${ownsProvider})`, async t => {
+for (const closeProvider of [false, true]) {
+  test(`server startup cleans up a failed listener registration (owned: ${closeProvider})`, async t => {
     const cause = new Error('listener registration failed')
-    const provider = new Provider()
+    const provider = new MemoryProvider()
     t.after(() => provider.close())
     const previous = process.listenerCount('workerMessage')
     t.mock.method(
@@ -36,19 +36,19 @@ for (const ownsProvider of [false, true]) {
       },
       { times: 1 }
     )
-    await assert.rejects(createWorkerServer({ provider, ownsProvider }), {
+    await assert.rejects(createWorkerServer({ provider, closeProvider }), {
       code: 'MEMORIA_INITIALIZATION_FAILED',
       cause
     })
     assert.equal(process.listenerCount('workerMessage'), previous)
-    if (ownsProvider) await provider.close()
-    assert.equal(provider.status, ownsProvider ? 'closed' : 'ready')
+    if (closeProvider) await provider.close()
+    assert.equal(provider.status, closeProvider ? 'closed' : 'ready')
   })
 }
 
 test('server close wraps an owned provider failure', async t => {
   const cause = new Error('provider cleanup failed')
-  t.mock.method(Provider.prototype, 'close', async (): Promise<never> => {
+  t.mock.method(MemoryProvider.prototype, 'close', async (): Promise<never> => {
     throw cause
   })
   const server = new Server()
@@ -57,7 +57,7 @@ test('server close wraps an owned provider failure', async t => {
 })
 
 test('a server leaves a borrowed provider open', async () => {
-  const provider = new Provider()
+  const provider = new MemoryProvider()
   const server = await createWorkerServer({ provider })
   await server.close()
   assert.equal(provider.status, 'ready')
@@ -65,7 +65,7 @@ test('a server leaves a borrowed provider open', async () => {
 })
 
 test(
-  'real worker clients share entries, events, invalidation and graceful server shutdown',
+  'real worker clients share entries, invalidation and graceful server shutdown',
   {
     timeout: 5000
   },
@@ -78,20 +78,13 @@ test(
     const reader = await createWorkerCache<number>(options)
     t.after(() => writer.close())
     t.after(() => reader.close())
-    const events: CacheEvent[] = []
-    reader.subscribe(event => {
-      events.push(event)
-    })
-    await reader.get('barrier')
 
     await writer.set('parent', 1)
     await writer.set('child', 2, { parentIds: ['parent'], tags: ['tag'] })
     assert.equal((await reader.get('child'))?.value, 2)
     assert.deepEqual(await reader.listByTags(['tag']), ['child'])
     await writer.delete('parent')
-    await reader.get('barrier')
     assert.equal(await reader.get('child'), undefined)
-    assert.ok(events.some(event => event.id === 'child' && event.type === 'delete' && event.source === writer.id))
 
     const disconnected = Promise.withResolvers<Error | undefined>()
     reader.onClose(disconnected.resolve)
