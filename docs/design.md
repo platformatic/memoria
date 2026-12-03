@@ -1,87 +1,67 @@
 # Memoria design
 
-Memoria is a dependency-aware cache for Node.js. Entries can name parents and tags. Rewriting or deleting a parent invalidates its descendants, and a child cannot outlive an existing parent.
+Memoria is a dependency-aware cache for Node.js. Rewriting or deleting a parent invalidates its descendants. Existing parents bound a child's expiration.
 
-The [API reference](reference.md) documents the application API. This document explains the semantics and the boundaries between cache, provider, and transport. Backend-specific behavior belongs to the provider package.
+The [API reference](reference.md) documents the application API. Backend-specific storage behavior belongs to the [Valkey design](../packages/memoria-valkey/DESIGN.md).
 
 ## Public contracts
 
-The interfaces in [`packages/memoria/src/types.ts`](../packages/memoria/src/types.ts) are the public contracts:
+The interfaces in [`types.ts`](../packages/memoria/src/types.ts) define two contracts:
 
-| Contract         | Responsibility                                                                          |
-| ---------------- | --------------------------------------------------------------------------------------- |
-| `CacheAPI<T>`    | Application-facing reads, writes, listings, iterators, and lifecycle. |
-| `ProviderAPI<T>` | Execution of typed cache operations and lifecycle.                   |
-| `ServerAPI`      | Identity, lifecycle status, and shutdown of a running server.                           |
+| Contract   | Responsibility                                                                           |
+| ---------- | ---------------------------------------------------------------------------------------- |
+| `Cache<T>` | Reads, writes, paginated lists, iterators, identity, lifecycle, and close notifications. |
+| `Server`   | Identity, lifecycle status, and shutdown of a running server.                            |
 
-`Cache` implements `CacheAPI` and delegates operations to `ProviderAPI`. It contains no worker identifiers, ports, handshake state, remote request timers, or reconnection policy.
+`MemoryCache` implements `Cache` with local entries and indexes. `WorkerCache` implements the same interface over a message port. `ValkeyCache` implements it using Valkey and an internal memory cache. They are independent implementations, with no mandatory wrapper or separate provider layer.
 
-`MemoryProvider` implements the contract using in-memory entries and indexes. `WorkerProvider` implements the same contract by forwarding operations to a server. They do not inherit from one another. Backend implementations also implement `ProviderAPI` rather than extending the in-memory provider. `WorkerProvider` and its factory live alongside `Server` in `server.ts`, as the client side of that protocol.
+`WorkerServer` implements `Server`. It holds a `Cache<T>`, creating a `MemoryCache` by default, and calls its public methods directly. Message decoding and operation selection belong to the transport. Cache semantics, validation, and pagination belong to the cache.
 
-The files may group several implementations together. Their contracts, rather than their module locations, define the dependency boundary.
+`cache.ts` contains the memory implementation. `worker.ts` contains the worker client and server. Valkey lives in `@platformatic/memoria-valkey`.
 
-Application code should depend on interfaces and factories. Private methods use JavaScript `#` names and are not subclass hooks. Neither transport internals nor dependency-traversal internals are extension points.
+Applications and decorators depend on the interfaces and factories. JavaScript-private indexing, traversal, and transport methods are not subclass hooks.
 
 ## Ready instances and ownership
 
-| Factory                               | Result                                                    |
-| ------------------------------------- | --------------------------------------------------------- |
-| `createCache(options?)`               | A ready `CacheAPI`, created synchronously.                |
-| `createProvider(options?)`            | A ready in-memory `ProviderAPI`, created synchronously.   |
-| `await createWorkerCache(options)`    | A ready `CacheAPI` backed by a connected worker provider. |
-| `await createWorkerProvider(options)` | A connected `ProviderAPI`.                                |
-| `await createWorkerServer(options?)`  | A running `ServerAPI` in the calling thread.              |
+| Factory                                                                    | Result                             |
+| -------------------------------------------------------------------------- | ---------------------------------- |
+| `createCache(options?)` / `createMemoryCache(options?)`                    | A ready `Cache<T>`, synchronously. |
+| `await createWorkerCache(options)`                                         | A connected `Cache<T>`.            |
+| `await createValkeyCache(options)`                                         | A connected `Cache<T>`.            |
+| `await createWorkerServer(options?)` / `await createValkeyServer(options)` | A running `Server`.                |
 
-The caller does not perform a second initialization step. Connection-bearing factories wait for readiness and release acquired resources before rejecting if setup fails.
+Connection-bearing factories wait for readiness and release acquired resources on setup failure. Direct constructors are lower-level APIs and may require `connect()`.
 
-`LifecycleStatus` is `ready`, `closing`, or `closed`. Shutdown changes status to `closing` before rejecting new work. It drains accepted operations, releases owned resources, and finally reports `closed`. Repeated `close()` calls return the same promise.
+Closing changes status from `ready` to `closing` before accepting more work, drains accepted operations, releases resources, and finishes at `closed`. Repeated `close()` calls return the same promise. Public methods use explicit `try/finally` blocks to retire accepted operations on success or failure.
 
-A provider created internally is always owned. A supplied provider is borrowed unless `closeProvider: true` transfers shutdown responsibility to the cache or server.
+A server owns a cache it creates internally. A supplied cache is borrowed unless `closeCache: true` transfers responsibility:
 
 ```ts
-import { createCache, createProvider, createWorkerServer } from '@platformatic/memoria'
+import { createMemoryCache, createWorkerServer } from '@platformatic/memoria'
 
-const provider = createProvider({ ttl: 60_000 })
-const cache = createCache({ provider })
-const server = await createWorkerServer({ provider, name: 'responses' })
+const cache = createMemoryCache({ ttl: 60_000 })
+const server = await createWorkerServer({ cache, name: 'responses' })
 
-// During shutdown, close the users of a borrowed provider before its owner.
-await cache.close()
+// Stop users of the borrowed cache before closing it.
 await server.close()
-await provider.close()
+await cache.close()
 ```
 
-`CacheAPI` and `ProviderAPI` expose `onClose`. The callback receives the shutdown or disconnection error, if any, after closure completes. Asynchronous listener completion is not part of the shutdown barrier.
+A worker client's closure affects its own connection only. A Valkey cache owns its command connections, subscriptions, and local cache.
 
 ## Entries, parents, and tags
 
-An entry has an ID, a value, parent IDs, tags, creation and update timestamps, and optional stale and expiration deadlines.
+Entries contain a value, ID, parent IDs, tags, creation and update timestamps, and optional stale and expiration deadlines.
 
-IDs and parent IDs are non-empty, well-formed Unicode strings. Names cannot contain braces or `::`. Tags may be empty; single colons are valid. Invalid names are rejected before a rewrite can invalidate existing data.
+Names are well-formed Unicode without braces or `::`. IDs and parent IDs are non-empty; tags may be empty. Single colons are valid. Invalid names are rejected before rewriting existing data.
 
-Parent IDs and tags are deduplicated. A self-parent is ignored. Several parents and cycles are supported.
+Parent IDs and tags are deduplicated. Self-parents are ignored. Multiple parents and cycles are supported.
 
-```ts
-await cache.set('user:1', user, { ttl: 60_000 })
-await cache.set('profile:1', profile, {
-  parentIds: ['user:1'],
-  tags: ['profiles']
-})
+Parents are dependencies: deleting any parent invalidates the child. Tags are selectors and do not propagate invalidation or expiration. A filter's outer items are alternatives; an inner array requires every tag. Empty groups and filters match nothing.
 
-await cache.delete('user:1') // Also deletes profile:1.
-```
-
-Parents are dependencies. Deleting any parent deletes the child, even if other parents remain.
-
-Tags are selectors. They do not create dependencies or propagate expiration. A filter's outer items are alternatives, and an inner array requires every named tag. An empty filter or group matches nothing.
-
-A parent need not exist. An entry can depend on a virtual parent that is never written. Deleting that ID still invalidates its descendants. This makes parents usable as invalidation groups without creating artificial entries.
-
-For a visual reference, see the [dependency diagram](../diagrams/dependencies.png).
+A parent need not exist. Deleting a virtual parent still traverses and removes its descendants. Applications can use this to define invalidation groups without artificial entries.
 
 ## Reads and lifetimes
-
-An entry has up to three phases:
 
 ```text
 written              staleAt              expiresAt
@@ -89,161 +69,99 @@ written              staleAt              expiresAt
            ttl                staleTtl
 ```
 
-The fresh duration and additional stale duration are non-negative safe integer milliseconds. Each falls back independently to the provider default. A zero fresh duration requests a persistent entry, subject to any parent bound.
+`ttl` and `staleTtl` are non-negative safe integer milliseconds. Each independently falls back to the cache default. Zero fresh duration requests persistence, subject to parent bounds.
 
-Fresh reads return the entry. Stale reads require `allowStale: true`. Expired or missing entries return `undefined`, even if an expired entry has not been physically removed.
+Fresh reads return the entry. Stale reads require `allowStale: true`. Missing or expired entries return `undefined`, regardless of physical cleanup timing.
 
-`createdAt` survives a rewrite. `updatedAt` records the last write and determines listing order. `null` represents an absent deadline.
+`createdAt` survives replacement. `updatedAt` records the last write and determines listing order. `null` means no deadline.
 
-In-memory values are passed by reference. Entry metadata is copied on reads so callers cannot change the indexes by modifying returned tag or parent arrays. Applications that need consistent local and remote behavior should treat values as immutable: a remote value is copied through structured clone.
+In-memory values are shared references. Metadata arrays are copied to protect indexes. Worker values cross structured clone; Valkey values cross its configured serializer. Applications needing consistent behavior across implementations should treat values as immutable.
 
 ### The expiration bound
 
-An entry's expiration is the earliest of its requested expiration and the finite expirations of its existing parents. A persistent parent imposes no bound. A missing parent imposes no bound until it is created.
+Expiration is the earliest of the requested deadline and finite deadlines of existing parents. Missing or persistent parents impose no bound.
 
-If a new parent acquires a finite expiration while children already name it, the provider lowers the deadlines of descendants that would outlive it. A descendant already within the bound stops that branch of the traversal.
+Creating a formerly virtual parent with finite expiration lowers descendants that would outlive it. A descendant already within the bound stops that branch. Only `expiresAt` is bounded: `staleAt` may be later, but reads check expiration first.
 
-Only `expiresAt` is bounded. `staleAt` can end up later than `expiresAt`, which is harmless because expiration is checked first. The originally requested lifetime is not remembered, so a bound is not automatically lifted later.
+Expiration does not cascade. Under the bound, descendants are already expired or expire with the parent. Becoming stale also invalidates nothing.
 
-Expiration does not cascade. Under the bound, descendants are already expired or expire at the same moment as their parent. Becoming stale also invalidates nothing.
-
-The bound is not transactional. A child written concurrently with a changing parent can miss the latest bound.
+Bounds are not transactional. A concurrent write can miss a newly changed parent deadline. The original requested lifetime is not remembered and is not restored when a bound changes.
 
 ### Validity changes
 
-`updateValidity(id, timestampOrNull)` changes expiration without rewriting the value. It leaves `createdAt`, `updatedAt`, and `staleAt` unchanged.
-
-- Lowering a deadline also lowers descendants that would otherwise outlive the entry.
-- Raising a deadline is capped by existing parents and never extends descendants.
-- Changing a missing entry does nothing.
+`updateValidity` changes only expiration. Lowering a deadline propagates to descendants that would outlive it. Raising it is capped by parents and never extends descendants. Missing entries are ignored.
 
 ## Replacement and deletion
 
-Rewriting an existing entry performs these steps:
+Replacement reads the old entry, retains its creation timestamp, removes the entry and descendants, computes the new parent bound, and writes the replacement and its indexes. Omitted tags and parents are dropped.
 
-1. Read the previous entry and retain its creation timestamp.
-2. Delete that entry and every descendant.
-3. Bound the replacement's expiration by its parents.
-4. Write the new entry and its indexes.
-5. Emit `update` for the replacement.
+Deletion walks descendants even if the target has no entry. Each traversal tracks visited IDs to terminate cycles and avoid repeated shared descendants.
 
-Deleted descendants emit `delete`; the replacement target does not. A first write emits `create`. A full replacement drops parents and tags that were not supplied again.
+Rewrites are not atomic. Reads can miss between deletion and replacement; concurrent writes and deletes are not isolated.
 
-See the [replacement diagram](../diagrams/replacement.png).
-
-Deletion walks descendants even if the target has no entry of its own. Each walk tracks visited IDs to terminate cycles and avoid repeated visits through shared descendants. This is an implementation invariant, not an overridable traversal hook.
-
-A rewrite is not atomic. Reads can miss between deletion and replacement, and concurrent writes or deletions are not isolated.
+The core exposes no change-notification API. Valkey publishes internal invalidations after mutations to discard peer copies; these are backend coordination messages.
 
 ## Listing and pagination
 
-`list`, `listByTags`, and `children` return IDs by default and complete entries with `withValues: true`. Stale entries are included. `expired: true` includes physically retained expired in-memory entries.
+`list`, `listByTags`, and `children` return IDs or complete entries with `withValues: true`. Stale entries are included. `expired: true` exposes physically retained expired memory entries.
 
-Results are ordered by `updatedAt`, oldest first. Recursive child listings order each level separately, exclude the starting ID, and visit each descendant once.
+Each method validates and applies `offset` and `limit`. Recursive children are ordered within each level, exclude the starting ID, and visit descendants once. Results are ordered by `updatedAt`; Valkey additionally uses ID to break timestamp ties.
 
-The provider receives one listing operation with explicit non-negative safe integer `offset` and `limit`. It returns one page, without retaining an iterator cursor. The cache's iterators convert `batchSize` and `offset` into successive page requests.
+Iterators translate `batchSize` and `offset` into independent page reads. Each page participates in shutdown tracking; suspended or abandoned iterators hold no pending operation or backend cursor. Each page may repeat selection and sorting. Concurrent mutations can cause skipped or repeated items.
 
-An abandoned iterator leaves no provider state to release. Each new page can repeat selection and sorting, so a full iteration may cost more than one array listing. Concurrent writes can lead to skipped or repeated entries.
-
-These are management and inspection operations, not a snapshot API.
+The server forwards listing options to its cache exactly as it forwards get/set arguments. It does not collect iterator results or duplicate pagination validation.
 
 ## In-memory cleanup and capacity
 
-The in-memory provider keeps entries, parent and tag indexes, and a deadline heap. The deadline map identifies the current record for each ID; stale heap records are discarded or compacted.
+`MemoryCache` holds entry, parent, and tag maps and a deadline heap. The deadline map identifies the current record for each ID; stale heap records are discarded or compacted.
 
-A single unreferenced timer targets the next expiration. `expirationResolution` rounds cleanup timing upward so nearby deadlines can share work. A timer removes a bounded batch, then reschedules. Reads still reject expired entries immediately.
+A single unreferenced timer targets the next expiration. `expirationResolution` rounds cleanup upward. Each callback removes a bounded batch and reschedules. Reads still reject expired entries immediately.
 
-Expiration removes each entry independently. It does not recursively delete descendants.
-
-`maxEntries` limits the number of real entries. Virtual parents do not count. Before rejecting a new ID with `MEMORIA_FULL`, the provider reclaims expired entries. It does not evict live entries to make room.
+`maxEntries` counts real entries, not virtual parents. Before rejecting a new ID with `MEMORIA_FULL`, the cache reclaims expired entries. It never evicts live entries to make room.
 
 ## Worker transport
 
-Run the server in whichever thread owns the provider:
+The topology is a star. Each `WorkerCache` has a channel to a `WorkerServer`. Factories do not discover servers, start worker threads, or reconnect clients.
 
-```ts
-import { createWorkerServer } from '@platformatic/memoria'
+Thread-ID setup creates a channel, transfers one port with the server name to the explicit host, and waits for readiness on the other port. Supplied `messagePort` setup skips thread routing but still waits for confirmation. The other end must already be attached by transport setup.
 
-const server = await createWorkerServer({ name: 'responses' })
-```
-
-Another thread uses:
-
-```ts
-import { createWorkerCache } from '@platformatic/memoria'
-
-const cache = await createWorkerCache({ threadId: hostThreadId, name: 'responses' })
-```
-
-The topology is a star. Each worker provider has its own channel to the server. Caches do not discover servers, start workers, or communicate with each other. See the [topology diagram](../diagrams/topology.png).
-
-### Connection setup
-
-The worker factory creates a channel, transfers one port with the server name to the explicit host thread, and waits for readiness on the other port. The server accepts matching connection requests and confirms readiness after attaching its handlers.
-
-When supplied with an existing `messagePort`, the factory skips thread routing but still waits for the server's confirmation. The other end must already have been attached by the process's transport setup. There is no public port-attachment or server port-creation hook.
-
-Only the thread-ID path requires `postMessageToThread`. `name` defaults to `'default'`; it is valid only with a thread ID. `connectTimeout` bounds readiness setup, and optional `requestTimeout` bounds an individual reply.
-
-A factory failure closes the connection resources it acquired. A closed remote cache is not automatically reconnected.
+`name` defaults to `'default'`; it is valid only with a thread ID. Only thread-ID routing needs `postMessageToThread`. `connectTimeout` bounds readiness; optional `requestTimeout` bounds individual replies.
 
 ### Operations and messages
 
-`ProviderOperation<T>` contains the typed cache operation and its arguments. The provider receives the initiating cache's ID separately as `source`, which backend providers may use in their internal invalidation protocol.
+`Operation<T>` describes the seven standard requests; `Response<T, O>` describes their results. `WorkerCache` attaches a correlation ID and its own instance ID as the wire source. `WorkerServer` switches on the operation and directly calls the corresponding cache method.
 
-`WorkerProvider` adds correlation IDs and sends operations to the server, which calls `provider.dispatch(operation, source)`. Responses carry their request ID; errors carry their code explicitly because structured clone does not preserve custom error properties.
+Storage implementations have no `dispatch` method. `WorkerCache` has a private request helper for message correlation, timeout handling, and port references, not an execution wrapper around cache semantics.
 
-These message handlers and serialization helpers are private. Their existence does not define a supported subclass or custom-operation protocol.
+Errors carry their code explicitly because structured clone does not preserve custom properties. Unsupported message kinds are rejected. Serialization and message handlers remain private.
 
-The worker provider references its port while requests are pending, then unreferences it. Idle caches do not keep their thread alive. The server keeps its hosting thread alive until shutdown.
+The client references its port while requests are pending, then unreferences it. The server keeps its host thread alive until shutdown.
 
 ### Disconnection and shutdown
 
-A lost connection rejects outstanding requests with `MEMORIA_DISCONNECTED`, closes the worker provider, and closes the cache using it. Later cache calls fail with `MEMORIA_CLOSED`.
+A lost connection rejects outstanding requests with `MEMORIA_DISCONNECTED` and closes the worker cache. Later calls fail with `MEMORIA_CLOSED`.
 
-A request timeout does not roll back remote work. With no timeout, a healthy but nonresponsive peer can leave the request pending.
+A timeout does not roll back remote work. With no timeout, a nonresponsive peer can leave a request pending indefinitely.
 
-A server rejects new work while closing, drains accepted operations, closes its ports, and closes an owned provider. Closing a client cache closes its own worker provider, not the server's provider.
+The server stops accepting requests, drains accepted work, closes ports, and closes its cache if owned.
 
 ## Lifecycle notifications
 
-Cache and provider implementations use `EventEmitter` with `captureRejections: true` for `onClose` notifications. Listener promises are not awaited. Listeners must handle their own errors: synchronous throws propagate from emission and stop subsequent listeners. Rejected listener promises emit an unhandled `error` event, which normally terminates the process. Memoria does not install an internal error handler.
+Cache implementations use `EventEmitter` with `captureRejections: true` for `onClose`. Notifications occur after cleanup; listener promises are not awaited.
 
-## Composition instead of hooks
+Synchronous listener throws propagate and stop subsequent listeners. Promise rejections emit an unhandled `error` event, normally terminating the process. Listeners must handle their own failures.
 
-An application adapter can depend only on `CacheAPI`. A custom provider or decorator implements `ProviderAPI` and can be passed directly to a cache or server.
+## Composition and guarantees
 
-A provider decorator delegates standard operations through `dispatch`, forwards close listeners, and makes ownership explicit. An independently implemented provider must preserve dependency traversal, lifetime bounds, listing semantics, and shutdown behavior.
+A custom cache implements `Cache<T>` and can be passed directly to a server. A decorator delegates public methods and preserves metadata, dependency traversal, lifetime bounds, pagination, and lifecycle. Additional application methods compose this API; the worker protocol has no custom-operation extension mechanism.
 
-There is no need to override internal read, write, index, expiry, or transport methods. Those are JavaScript-private implementation details.
-
-The current `ProviderOperation` union contains the seven standard operations only. Additional application methods should compose those operations; an optimized custom request would require a separately designed protocol change.
-
-## Backend providers
-
-A backend provider implements the same contract as the in-memory and worker providers. It does not inherit their private state or algorithms.
-
-For cross-process sharing, see the [Valkey package](../packages/memoria-providers-valkey/README.md) and its [backend design](../packages/memoria-providers-valkey/DESIGN.md). Connection settings, serialization, tracking, cluster routing, and key layout are documented there.
-
-## Guarantees and limits
-
-Memoria is a cache, not a database. Applications must be able to rebuild a missing entry.
-
-- Reads reject expired entries, independently of physical cleanup timing.
-- A completed deletion has removed the descendants found by that traversal.
-- In-memory data does not survive loss of its hosting provider.
-- Rewrites and concurrent changes are not isolated transactions.
-- Listing is not a consistent snapshot.
-- Local values are shared references; remote values are copies.
-- Expiration cleanup and backend invalidation can be delayed.
-
-Application errors have stable codes. Inspect `error.code`; underlying failures are retained as `cause`. See the [error reference](reference.md#errors).
+Memoria is a cache, not a transactional database. Applications must rebuild missing data. In-memory data does not survive loss of its host. Backend invalidations and physical cleanup can be delayed. Application errors have stable codes and retain underlying failures as `cause`.
 
 ## Application to undici-cache-redis version 2
 
-This is a proposed integration, not an additional Memoria API. An Undici adapter can compose `CacheAPI` for response storage and management rather than subclassing Memoria classes.
+An Undici adapter can compose `Cache` for response storage and management. This is a proposed integration, not another Memoria API.
 
-Responses can use a hierarchy of hostname, path, method, and variant. The group entries have no response payload; variants hold the response:
+Responses can use hostname, path, method, and variant dependencies:
 
 ```text
 example.com
@@ -253,26 +171,6 @@ example.com
         └── variant B
 ```
 
-Deleting a method, path, or hostname then removes its variants through ordinary parent dependencies.
+Deleting a group invalidates its variants. Before storing a variant, create missing groups and extend group deadlines from hostname to method when necessary. Persistent variants need persistent groups. Group deadlines need not shrink when their longest-lived variant disappears.
 
-Before writing a variant, the adapter creates missing groups. If the variant needs a later deadline, it calls `updateValidity` from hostname down to method before writing the variant. A persistent variant requires persistent groups. Group deadlines need not shrink when their longest-lived variant is removed.
-
-The adapter remains responsible for identifiers and `Vary` matching, HTTP freshness, complete bounded response bodies, revalidation, tag invalidation, and management operations. Tag invalidation composes listing and deletion. Variant lookup can use standard child listings; a dedicated remote operation is not currently supported.
-
-### Compatibility considerations
-
-Version 2's public API and migration tooling belong to the Undici adapter, not this library.
-
-- Response updates and deletions still invalidate dependents.
-- Expiration alone does not invalidate unrelated tagged entries. Express a real dependency with a parent so the dependent variant cannot outlive it.
-- If an application maps a dependency to one variant, other variants do not become parents automatically. Self-parent references are ignored.
-- A missing parent imposes no initial bound; creating it later applies the bound.
-- Backend version and data-layout migration requirements belong to the selected provider package.
-- Thread-ID routing requires a runtime with `postMessageToThread`; an already provisioned port avoids that requirement.
-
-## Future improvements
-
-- An independent native provider could reduce the memory used by entries and indexes.
-- Serialized in-memory values could support exact byte accounting and alternative transfer strategies.
-- Indexes supporting direct positional access could reduce repeated offset work in iterators.
-- Additional remote operations need an explicit typed protocol contract, not access to private handlers.
+The adapter owns identifier construction, `Vary` matching, HTTP freshness, complete bounded response bodies, revalidation, and management operations. Tag invalidation combines listing and deletion; variant lookup uses child listings.

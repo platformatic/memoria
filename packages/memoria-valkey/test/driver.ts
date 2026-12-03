@@ -12,7 +12,7 @@ export interface MockDriver {
   reads: string[]
 }
 
-// Mock the driver boundary, not the provider's private implementation.
+// Mock the driver boundary, not the cache's private implementation.
 export function mockDriver (t: TestContext, primaries = 1): MockDriver {
   const state: MockDriver = { clients: [], clusters: [], subscribers: [], nodes: [], entries: new Map(), reads: [] }
   for (let i = 0; i < primaries; i++) {

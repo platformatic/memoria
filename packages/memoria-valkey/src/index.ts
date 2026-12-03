@@ -1,17 +1,18 @@
 import {
   MemoriaError,
-  Protocol,
-  MemoryProvider,
+  createMemoryCache,
   createWorkerServer,
+  type BaseListOptions,
+  type Cache,
   type ChildrenIteratorOptions,
+  type ChildrenOptions,
   type CloseListener,
   type Entry,
   type GetOptions,
+  type IteratorOptions,
   type LifecycleStatus,
-  type ProviderAPI,
-  type ProviderOperation,
-  type ProviderResult,
-  type ServerAPI,
+  type ListItem,
+  type Server,
   type SetOptions,
   type TagFilter,
   type TraversalContext,
@@ -39,7 +40,7 @@ import type {
   Indexes,
   Serializer,
   Subscription,
-  ValkeyProviderOptions,
+  ValkeyCacheOptions,
   ValkeyServerOptions
 } from './types.ts'
 
@@ -48,23 +49,23 @@ export type {
   Serializer,
   SharedValkeyServerOptions,
   Tracking,
-  ValkeyProviderOptions,
+  ValkeyCacheOptions,
   ValkeyServerOptions
 } from './types.ts'
 
 const fields = ['id', 'parentIds', 'tags', 'createdAt', 'updatedAt', 'staleAt', 'expiresAt']
 
-export class ValkeyProvider<T = unknown> implements ProviderAPI<T> {
+export class ValkeyCache<T = unknown> implements Cache<T> {
   #id: string
   #status: LifecycleStatus
   #connected: boolean
-  #local: ProviderAPI<Entry<T>>
+  #local: Cache<Entry<T>>
   #localQueue: Promise<void>
   #events: EventEmitter
   #closePromise?: Promise<void>
   #closeError?: Error
   #requests: Set<Promise<void>>
-  #options: ValkeyProviderOptions<T>
+  #options: ValkeyCacheOptions<T>
   #prefix: string
   #serializer: Serializer<T>
   #pendingLocalUpdates: Map<string, number>
@@ -75,7 +76,7 @@ export class ValkeyProvider<T = unknown> implements ProviderAPI<T> {
   #nativeTracking?: boolean
   #fieldCommand?: typeof Command
 
-  constructor (options: ValkeyProviderOptions<T>) {
+  constructor (options: ValkeyCacheOptions<T>) {
     for (const key of ['ttl', 'staleTtl', 'maxEntries', 'expirationResolution'] as const) {
       const value = options[key]
       if (value !== undefined && (!Number.isSafeInteger(value) || value < 0)) {
@@ -98,7 +99,7 @@ export class ValkeyProvider<T = unknown> implements ProviderAPI<T> {
     this.#id = randomUUID()
     this.#status = 'ready'
     this.#connected = false
-    this.#local = new MemoryProvider<Entry<T>>({
+    this.#local = createMemoryCache<Entry<T>>({
       maxEntries: options.maxEntries,
       expirationResolution: options.expirationResolution
     })
@@ -120,69 +121,179 @@ export class ValkeyProvider<T = unknown> implements ProviderAPI<T> {
     return this.#status
   }
 
-  async dispatch<O extends ProviderOperation<T>> (operation: O, source: string): Promise<ProviderResult<T, O>> {
+  async get (key: string, options?: GetOptions): Promise<Entry<T> | undefined> {
     this.#assertReady()
     const { promise, resolve } = Promise.withResolvers<void>()
     this.#requests.add(promise)
-    let result: Entry<T> | (string | Entry<T>)[] | void
 
     try {
-      switch (operation.type) {
-        case Protocol.GET:
-          result = await this.#get(operation.key, operation.options ?? {})
-          break
-        case Protocol.SET:
-          result = await this.#set(operation.key, operation.value, operation.options ?? {}, source)
-          break
-        case Protocol.DELETE:
-          result = await this.#delete(operation.key, this.#createTraversal(operation.key, 'delete', source))
-          break
-        case Protocol.UPDATE_VALIDITY: {
-          const { key, expiresAt } = operation
-          if (expiresAt !== null && !Number.isSafeInteger(expiresAt)) {
-            throw new MemoriaError('The value of expiresAt must be null or a safe integer.', 'MEMORIA_INVALID_OPTIONS')
-          }
-          const entry = await this.#read(key)
-          if (expiresAt !== null && expiresAt < (entry?.expiresAt ?? Infinity)) {
-            result = await this.#limitValidity(key, expiresAt, this.#createTraversal(key, 'limit', source))
-          } else {
-            result = await this.#extendValidity(key, expiresAt, source)
-          }
-          break
-        }
-        case Protocol.LIST:
-        case Protocol.LIST_BY_TAGS:
-        case Protocol.CHILDREN: {
-          const { offset, limit } = operation.options
-          if (![offset, limit].every((value): boolean => Number.isSafeInteger(value) && value >= 0)) {
-            throw new MemoriaError(
-              'The offset and limit must be non-negative safe integers.',
-              'MEMORIA_INVALID_OPTIONS'
-            )
-          }
-          const options = { ...operation.options, batchSize: limit }
-          if (operation.type === Protocol.LIST) {
-            result = await this.#list(options)
-          } else if (operation.type === Protocol.LIST_BY_TAGS) {
-            result = await this.#listByTags(operation.tags, options)
-          } else {
-            result = await this.#children(
-              operation.key,
-              options,
-              this.#createTraversal(operation.key, 'children', source)
-            )
-          }
-          break
-        }
-        default:
-          throw new MemoriaError('The cache request type is unknown.', 'MEMORIA_UNKNOWN_MESSAGE')
+      return await this.#get(key, options ?? {})
+    } finally {
+      this.#requests.delete(promise)
+      resolve()
+    }
+  }
+
+  async set (key: string, value: T, options?: SetOptions): Promise<void> {
+    this.#assertReady()
+    const { promise, resolve } = Promise.withResolvers<void>()
+    this.#requests.add(promise)
+
+    try {
+      await this.#set(key, value, options ?? {}, this.id)
+    } finally {
+      this.#requests.delete(promise)
+      resolve()
+    }
+  }
+
+  async delete (key: string): Promise<void> {
+    this.#assertReady()
+    const { promise, resolve } = Promise.withResolvers<void>()
+    this.#requests.add(promise)
+
+    try {
+      await this.#delete(key, this.#createTraversal(key, 'delete', this.id))
+    } finally {
+      this.#requests.delete(promise)
+      resolve()
+    }
+  }
+
+  async updateValidity (key: string, expiresAt: number | null): Promise<void> {
+    this.#assertReady()
+    const { promise, resolve } = Promise.withResolvers<void>()
+    this.#requests.add(promise)
+
+    try {
+      if (expiresAt !== null && !Number.isSafeInteger(expiresAt)) {
+        throw new MemoriaError('The value of expiresAt must be null or a safe integer.', 'MEMORIA_INVALID_OPTIONS')
+      }
+
+      const entry = await this.#read(key)
+      if (expiresAt !== null && expiresAt < (entry?.expiresAt ?? Infinity)) {
+        await this.#limitValidity(key, expiresAt, this.#createTraversal(key, 'limit', this.id))
+      } else {
+        await this.#extendValidity(key, expiresAt, this.id)
       }
     } finally {
       this.#requests.delete(promise)
       resolve()
     }
+  }
 
-    return result as ProviderResult<T, O>
+  async list<O extends BaseListOptions = {}> (options?: O): Promise<ListItem<T, O>[]> {
+    this.#assertReady()
+    const { promise, resolve } = Promise.withResolvers<void>()
+    this.#requests.add(promise)
+
+    try {
+      const { offset = 0, limit = Number.MAX_SAFE_INTEGER } = options ?? {}
+      if (![offset, limit].every((value): boolean => Number.isSafeInteger(value) && value >= 0)) {
+        throw new MemoriaError('The offset and limit must be non-negative safe integers.', 'MEMORIA_INVALID_OPTIONS')
+      }
+
+      return (await this.#list({ ...options, offset, batchSize: limit })) as ListItem<T, O>[]
+    } finally {
+      this.#requests.delete(promise)
+      resolve()
+    }
+  }
+
+  async listByTags<O extends BaseListOptions = {}> (tags: TagFilter, options?: O): Promise<ListItem<T, O>[]> {
+    this.#assertReady()
+    const { promise, resolve } = Promise.withResolvers<void>()
+    this.#requests.add(promise)
+
+    try {
+      const { offset = 0, limit = Number.MAX_SAFE_INTEGER } = options ?? {}
+      if (![offset, limit].every((value): boolean => Number.isSafeInteger(value) && value >= 0)) {
+        throw new MemoriaError('The offset and limit must be non-negative safe integers.', 'MEMORIA_INVALID_OPTIONS')
+      }
+
+      return (await this.#listByTags(tags, { ...options, offset, batchSize: limit })) as ListItem<T, O>[]
+    } finally {
+      this.#requests.delete(promise)
+      resolve()
+    }
+  }
+
+  async children<O extends ChildrenOptions = {}> (key: string, options?: O): Promise<ListItem<T, O>[]> {
+    this.#assertReady()
+    const { promise, resolve } = Promise.withResolvers<void>()
+    this.#requests.add(promise)
+
+    try {
+      const { offset = 0, limit = Number.MAX_SAFE_INTEGER } = options ?? {}
+      if (![offset, limit].every((value): boolean => Number.isSafeInteger(value) && value >= 0)) {
+        throw new MemoriaError('The offset and limit must be non-negative safe integers.', 'MEMORIA_INVALID_OPTIONS')
+      }
+
+      return (await this.#children(
+        key,
+        { ...options, offset, batchSize: limit },
+        this.#createTraversal(key, 'children', this.id)
+      )) as ListItem<T, O>[]
+    } finally {
+      this.#requests.delete(promise)
+      resolve()
+    }
+  }
+
+  listIterator<O extends IteratorOptions = {}> (options?: O): AsyncIterableIterator<ListItem<T, O>> {
+    return this.#iterate(
+      (offset, limit): Promise<ListItem<T, O>[]> =>
+        this.list({ ...options, offset, limit }) as Promise<ListItem<T, O>[]>,
+      options
+    )
+  }
+
+  listByTagsIterator<O extends IteratorOptions = {}> (
+    tags: TagFilter,
+    options?: O
+  ): AsyncIterableIterator<ListItem<T, O>> {
+    return this.#iterate(
+      (offset, limit): Promise<ListItem<T, O>[]> =>
+        this.listByTags(tags, { ...options, offset, limit }) as Promise<ListItem<T, O>[]>,
+      options
+    )
+  }
+
+  childrenIterator<O extends ChildrenIteratorOptions = {}> (
+    key: string,
+    options?: O
+  ): AsyncIterableIterator<ListItem<T, O>> {
+    return this.#iterate(
+      (offset, limit): Promise<ListItem<T, O>[]> =>
+        this.children(key, { ...options, offset, limit }) as Promise<ListItem<T, O>[]>,
+      options
+    )
+  }
+
+  // eslint-disable-next-line @stylistic/generator-star-spacing
+  async *#iterate<O extends IteratorOptions> (
+    page: (offset: number, limit: number) => Promise<ListItem<T, O>[]>,
+    options?: O
+  ): AsyncIterableIterator<ListItem<T, O>> {
+    const batchSize = options?.batchSize ?? 10
+    let offset = options?.offset ?? 0
+    if (!Number.isSafeInteger(batchSize) || batchSize <= 0 || !Number.isSafeInteger(offset) || offset < 0) {
+      throw new MemoriaError(
+        'The batchSize must be a positive safe integer, and the offset must be a non-negative safe integer.',
+        'MEMORIA_INVALID_OPTIONS'
+      )
+    }
+
+    // Track requests per page so abandoning an iterator does not hold the cache open.
+    while (true) {
+      const items = await page(offset, batchSize)
+      // eslint-disable-next-line @stylistic/yield-star-spacing
+      yield* items
+      if (items.length < batchSize) {
+        return
+      }
+      offset += items.length
+    }
   }
 
   onClose (listener: CloseListener): Unsubscribe {
@@ -199,7 +310,7 @@ export class ValkeyProvider<T = unknown> implements ProviderAPI<T> {
       this.#status = 'closing'
       this.#closePromise = this.#closeResources()
         .catch((cause): never => {
-          this.#closeError = new MemoriaError('The Valkey provider could not be closed.', 'MEMORIA_CLOSE_FAILED', cause)
+          this.#closeError = new MemoriaError('The Valkey cache could not be closed.', 'MEMORIA_CLOSE_FAILED', cause)
           throw this.#closeError
         })
         .finally((): void => {
@@ -216,7 +327,7 @@ export class ValkeyProvider<T = unknown> implements ProviderAPI<T> {
 
   connect (): Promise<void> {
     if (this.#status !== 'ready') {
-      return Promise.reject(new MemoriaError('The provider is closed.', 'MEMORIA_CLOSED'))
+      return Promise.reject(new MemoriaError('The cache is closed.', 'MEMORIA_CLOSED'))
     }
     if (this.#connected) {
       return Promise.resolve()
@@ -225,7 +336,7 @@ export class ValkeyProvider<T = unknown> implements ProviderAPI<T> {
     this.#connectPromise ??= this.#createClient()
       .then((): void => {
         if (this.#status !== 'ready') {
-          throw new MemoriaError('The provider is closed.', 'MEMORIA_CLOSED')
+          throw new MemoriaError('The cache is closed.', 'MEMORIA_CLOSED')
         }
 
         this.#connected = true
@@ -234,7 +345,7 @@ export class ValkeyProvider<T = unknown> implements ProviderAPI<T> {
         this.#connectPromise = undefined
         throw cause instanceof MemoriaError
           ? cause
-          : new MemoriaError('The Valkey provider could not be initialized.', 'MEMORIA_STORAGE_ERROR', cause)
+          : new MemoriaError('The Valkey cache could not be initialized.', 'MEMORIA_STORAGE_ERROR', cause)
       })
 
     return this.#connectPromise
@@ -246,8 +357,7 @@ export class ValkeyProvider<T = unknown> implements ProviderAPI<T> {
 
     try {
       const local = await this.#localOperation(
-        async (): Promise<Entry<T> | undefined> =>
-          (await this.#local.dispatch({ type: Protocol.GET, key: id, options: { allowStale: true } }, this.id))?.value
+        async (): Promise<Entry<T> | undefined> => (await this.#local.get(id, { allowStale: true }))?.value
       )
       if (local && !this.#isExpired(local, Date.now())) {
         return local
@@ -302,7 +412,7 @@ export class ValkeyProvider<T = unknown> implements ProviderAPI<T> {
       )
     }
 
-    // Replacement invalidates descendants, including those absent from the local provider.
+    // Replacement invalidates descendants, including those absent from the local cache.
     const previous = await this.#read(id)
     if (previous) {
       await this.#delete(id, this.#createTraversal(id, 'replace', source))
@@ -624,7 +734,7 @@ export class ValkeyProvider<T = unknown> implements ProviderAPI<T> {
   async #createClient (): Promise<Client> {
     const driver = await import('iovalkey').catch((cause): never => {
       if (cause.code === 'ERR_MODULE_NOT_FOUND') {
-        throw new MemoriaError('Install iovalkey to use ValkeyProvider.', 'MEMORIA_MISSING_DEPENDENCY', cause)
+        throw new MemoriaError('Install iovalkey to use ValkeyCache.', 'MEMORIA_MISSING_DEPENDENCY', cause)
       }
       throw cause
     })
@@ -907,12 +1017,12 @@ export class ValkeyProvider<T = unknown> implements ProviderAPI<T> {
     return this.#localOperation(async (): Promise<void> => {
       if (id === null) {
         await this.#local.close()
-        this.#local = new MemoryProvider<Entry<T>>({
+        this.#local = createMemoryCache<Entry<T>>({
           maxEntries: this.#options.maxEntries,
           expirationResolution: this.#options.expirationResolution
         })
       } else {
-        await this.#local.dispatch({ type: Protocol.DELETE, key: id }, this.id)
+        await this.#local.delete(id)
       }
     })
   }
@@ -929,15 +1039,7 @@ export class ValkeyProvider<T = unknown> implements ProviderAPI<T> {
 
       // Cache the complete remote entry as a value, without recreating its dependency graph locally.
       try {
-        await this.#local.dispatch(
-          {
-            type: Protocol.SET,
-            key: entry.id,
-            value: entry,
-            options: { ttl, staleTtl: 0 }
-          },
-          this.id
-        )
+        await this.#local.set(entry.id, entry, { ttl, staleTtl: 0 })
       } catch (cause) {
         if (!(cause instanceof MemoriaError) || cause.code !== 'MEMORIA_FULL') {
           throw cause
@@ -958,10 +1060,10 @@ export class ValkeyProvider<T = unknown> implements ProviderAPI<T> {
 
   #assertReady (): void {
     if (this.#status !== 'ready') {
-      throw new MemoriaError('The provider is closed.', 'MEMORIA_CLOSED')
+      throw new MemoriaError('The cache is closed.', 'MEMORIA_CLOSED')
     }
     if (!this.#connected) {
-      throw new MemoriaError('The Valkey provider is not connected.', 'MEMORIA_NOT_CONNECTED')
+      throw new MemoriaError('The Valkey cache is not connected.', 'MEMORIA_NOT_CONNECTED')
     }
   }
 
@@ -1022,10 +1124,10 @@ export class ValkeyProvider<T = unknown> implements ProviderAPI<T> {
   }
 
   #assertConnected (): void {
-    // Dispatch rejects new requests while closing, but accepted requests retain their connection.
+    // Public methods reject new requests while closing, but accepted requests retain their connection.
     /* c8 ignore next 3 - hard to test */
     if (!this.#client) {
-      throw new MemoriaError('The provider is closed.', 'MEMORIA_CLOSED')
+      throw new MemoriaError('The cache is closed.', 'MEMORIA_CLOSED')
     }
   }
 
@@ -1147,27 +1249,35 @@ export class ValkeyProvider<T = unknown> implements ProviderAPI<T> {
   }
 }
 
-export async function createValkeyProvider<T = unknown> (options: ValkeyProviderOptions<T>): Promise<ProviderAPI<T>> {
-  const provider = new ValkeyProvider<T>(options)
+export async function createValkeyCache<T = unknown> (options: ValkeyCacheOptions<T>): Promise<Cache<T>> {
+  const cache = new ValkeyCache<T>(options)
   try {
-    await provider.connect()
-    return provider
+    await cache.connect()
+    return cache
   } catch (cause) {
-    await provider.close().catch((error): void => process.emitWarning(error))
+    await cache.close().catch((error): void => process.emitWarning(error))
     throw cause
   }
 }
 
-export async function createValkeyServer<T = unknown> (options: ValkeyServerOptions<T>): Promise<ServerAPI> {
-  if (options.provider !== undefined) {
+export async function createValkeyServer<T = unknown> (options: ValkeyServerOptions<T>): Promise<Server> {
+  if (options.cache !== undefined) {
     return createWorkerServer(options)
   }
 
-  const provider = await createValkeyProvider<T>(options)
+  const cache = await createValkeyCache<T>(options)
   try {
-    return await createWorkerServer({ provider, name: options.name, closeProvider: true })
+    return await createWorkerServer({ cache, name: options.name, closeCache: true })
   } catch (cause) {
-    await provider.close().catch((error): void => process.emitWarning(error))
+    try {
+      await cache.close()
+    } catch (error) {
+      throw new MemoriaError(
+        'The Valkey server could not be created and its cache could not be closed.',
+        'MEMORIA_INITIALIZATION_FAILED',
+        new AggregateError([cause, error])
+      )
+    }
     throw cause
   }
 }

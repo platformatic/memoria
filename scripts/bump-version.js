@@ -5,7 +5,7 @@ import { inc, valid } from 'semver'
 const manifestPaths = [
   'package.json',
   'packages/memoria/package.json',
-  'packages/memoria-providers-valkey/package.json'
+  'packages/memoria-valkey/package.json'
 ]
 const manifests = []
 for (const path of manifestPaths) {

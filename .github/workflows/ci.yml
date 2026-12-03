@@ -98,10 +98,10 @@ jobs:
       - name: Run memoria package test suite
         run: pnpm --filter @platformatic/memoria run test:coverage
 
-  memoria-providers-valkey:
-    name: 'memoria-providers-valkey - Node.js ${{ matrix.node }}'
+  memoria-valkey:
+    name: 'memoria-valkey - Node.js ${{ matrix.node }}'
     needs: setup
-    if: ${{ !inputs.job || inputs.job == 'memoria-providers-valkey' }}
+    if: ${{ !inputs.job || inputs.job == 'memoria-valkey' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -138,8 +138,8 @@ jobs:
               sleep 1
             done
           '
-      - name: Run memoria-providers-valkey package test suite
-        run: pnpm --filter @platformatic/memoria-providers-valkey run test:coverage
+      - name: Run memoria-valkey package test suite
+        run: pnpm --filter @platformatic/memoria-valkey run test:coverage
       - name: Collect Valkey failure diagnostics
         if: ${{ failure() }}
         run: |

@@ -1,8 +1,10 @@
-# Valkey provider design
+# Valkey cache design
 
-The provider implements the [core provider contract](../../docs/design.md#public-contracts). Its [README](README.md) documents setup, options, ownership, and errors.
+The cache implements the [core cache contract](../../docs/design.md#public-contracts). Its [README](README.md) documents setup, options, ownership, and errors.
 
-Valkey stores the shared cache. `ValkeyProvider` applies dependency and expiration rules using backend metadata and indexes. An internal `MemoryProvider` holds read-through copies only. There is no storage base class or subclass-hook contract.
+Valkey stores the shared cache. `ValkeyCache implements Cache<T>` applies dependency and expiration rules using backend metadata and indexes. `createMemoryCache<Entry<T>>()` creates its internal read-through cache. There is no storage base class, wrapper, or subclass-hook contract.
+
+The public methods execute operations directly and use explicit `try/finally` blocks to track accepted work. There is no operation dispatcher. Lists accept `offset` and `limit`; iterators request independent pages through these methods. `WorkerServer` can host a `ValkeyCache` through the same `Cache<T>` contract.
 
 ## Expiration without a shared cleanup process
 
@@ -12,7 +14,7 @@ The core [expiration bound](../../docs/design.md#the-expiration-bound) makes thi
 
 - Index fields expire with the entries they reference.
 - Reads check stored deadlines, independently of physical cleanup timing.
-- The internal memory provider can clean up local copies without touching shared data.
+- The internal memory cache can clean up local copies without touching shared data.
 
 ## Requirements and connections
 
@@ -20,9 +22,9 @@ Valkey 9+ or Redis 8+ supplies `HSETEX`, used to write index fields with their e
 
 The implementation uses hashes, pipelines, classic publish/subscribe, and optional client-side tracking. It does not require Lua scripts, Functions, modules, keyspace notifications, or runtime configuration changes.
 
-`iovalkey` is a dependency of this package, not the core package. The driver is loaded during the async provider factory's connection setup.
+`iovalkey` is a dependency of this package, not the core package. The driver is loaded during the async cache factory's connection setup.
 
-A standalone provider owns a command connection and a subscriber. For a cluster, the driver manages command routing and the provider subscribes on each primary. Subscriber connections reconnect independently, and cluster refreshes reconcile the set of primary subscribers.
+A standalone cache owns a command connection and a subscriber. For a cluster, the driver manages command routing and the cache subscribes on each primary. Subscriber connections reconnect independently, and cluster refreshes reconcile the set of primary subscribers.
 
 ## Key layout
 
@@ -76,7 +78,7 @@ Every write touches `entries`; a heavily used tag is also a single large key. Sp
 
 ### Reading
 
-The provider first checks its internal memory provider. On a miss, it reads entry hash metadata and requests the value only when needed. Metadata-only traversal does not deserialize values.
+The cache first checks its internal memory cache. On a miss, it reads entry hash metadata and requests the value only when needed. Metadata-only traversal does not deserialize values.
 
 A remote entry is cached locally as the value of an independent in-memory entry. Its original metadata remains intact; its parent and tag indexes are not recreated locally.
 
@@ -112,11 +114,11 @@ Update the entry's stored expiration and whole-key TTL, and update the expiratio
 
 Lowering traverses descendants that would otherwise outlive the new bound. Raising is capped by parents and leaves descendants unchanged. Invalidate the local copy and publish `updateValidity`.
 
-Reading metadata and applying changes are separate commands. A concurrent provider's change can be overwritten.
+Reading metadata and applying changes are separate commands. A concurrent cache's change can be overwritten.
 
 ### Listing
 
-The provider reads the relevant index hashes, combines tag groups where necessary, orders matches by `updatedAt` and ID, and selects a page.
+The cache reads the relevant index hashes, combines tag groups where necessary, orders matches by `updatedAt` and ID, and selects a page.
 
 It validates referenced entries before pagination so an orphan does not consume a result slot. Orphans are removed from the indexes that reference them.
 
@@ -136,7 +138,7 @@ Two mechanisms update local copies:
 | Expiration and eviction           | No.                 | Yes.            |
 | Other programs writing entry keys | No.                 | Yes.            |
 
-Internal publication carries the change type, entry ID, initiating source, and publishing provider ID. Receivers ignore their own publications. Peer messages invalidate local copies without repeating traversal or publication.
+Internal publication carries the change type, entry ID, source, and publishing cache ID. The source is the `ValkeyCache` instance ID, including for operations forwarded by a worker server. The separate sender field identifies self-publications to ignore. Peer messages invalidate local copies without repeating traversal or publication.
 
 Native tracking broadcasts changes under the exact entry prefix. Its notifications contain keys, not cache semantics: the receiver extracts IDs and discards local copies.
 
@@ -146,17 +148,19 @@ Automatic fallback accepts only recognized ACL denials or unsupported `CLIENT`, 
 
 Classic cluster messages can reach every primary, so only one active subscriber processes them. Native notifications remain node-local and are handled on every primary. Mixed native-tracking support across primaries is rejected.
 
-Subscription loss and recovery invalidate the complete local provider, since classic events may have been missed. Publication is not durable or exactly-once. Without tracking, external writes and eviction can leave a local copy usable until its own expiration.
+Subscription loss and recovery invalidate the complete local cache, since classic events may have been missed. Publication is not durable or exactly-once. Without tracking, external writes and eviction can leave a local copy usable until its own expiration.
 
-Local operations are queued. Each remote read or write uses a sequence token so an invalidation can cancel its pending fill. A full reset replaces the internal provider after queued local work completes. A full local provider skips the fill instead of rejecting an already successful backend operation.
+Local operations are queued. Each remote read or write uses a sequence token so an invalidation can cancel its pending fill. A full reset replaces the internal cache after queued local work completes. A full local cache skips the fill instead of rejecting an already successful backend operation.
 
 ## Failure and ownership
 
-Provider factories wait for command and subscription readiness. A setup failure closes acquired connections and the internal provider before rejecting.
+Cache factories wait for command and subscription readiness. A setup failure closes acquired connections and the internal cache before rejecting.
 
-Shutdown rejects new operations, drains accepted work and queued local operations, disconnects backend connections, and closes the local provider. Application close listeners run afterward.
+Shutdown rejects new operations, drains accepted work and queued local operations, disconnects backend connections, and closes the local cache. Application close listeners run afterward.
 
-`createValkeyServer` owns the provider it creates and closes it with the server, including cleanup after server-start failure. A provider passed to that factory is borrowed.
+`createValkeyServer` owns the cache it creates and closes it with the server, including cleanup after server-start failure. A cache passed to that factory is borrowed.
+
+If both startup and cleanup fail, the factory preserves both errors in an `AggregateError` cause on a `MEMORIA_INITIALIZATION_FAILED` error. A successful cleanup leaves the original startup error unchanged.
 
 Backend command failures retain their underlying cause. Multi-command operations are not rolled back; references either expire or can be removed as orphans during listing. Persistent leftovers may require explicit repair.
 

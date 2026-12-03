@@ -20,7 +20,7 @@ pnpm test
 pnpm test:coverage
 ```
 
-Backend service requirements and integration-test configuration are documented in the [Valkey package](../packages/memoria-providers-valkey/README.md#development). Package test suites run sequentially.
+Backend service requirements and integration-test configuration are documented in the [Valkey package](../packages/memoria-valkey/README.md#development). Package test suites run sequentially.
 
 Coverage checks require 100% statements, branches, functions, and lines for each source file. Configuration lives in `test/config/c8-config.json`. Each package writes its reports into its own `coverage/` directory. Core tests include real hosting workers, graceful shutdown, abrupt worker termination, and a runtime shim without `postMessageToThread`.
 

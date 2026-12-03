@@ -34,6 +34,8 @@ The cache is ready as soon as you create it. `get()` returns an entry containing
 
 Examples use JavaScript ES modules. TypeScript declarations are included.
 
+`MemoryCache`, `WorkerCache`, and `ValkeyCache` implement the same `Cache<T>` interface. `createCache()` and `createMemoryCache()` create an in-memory cache. Each implementation is used directly, with no additional wrapper.
+
 ## Common operations
 
 | Method                          | What it does                                                                                                                                               |
@@ -138,13 +140,13 @@ for await (const entry of cache.listByTagsIterator(['users'], { withValues: true
 
 `list()`, `listByTags()`, and `children()` accept `{ withValues: true }` to return complete entries instead of IDs. Each also has an iterator counterpart: `listIterator()`, `listByTagsIterator()`, and `childrenIterator()`.
 
-Results are ordered by last update, oldest first; recursive child listings order each level separately. Iterators fetch pages on demand and accept `batchSize` and `offset`. Concurrent writes can cause skipped or repeated results.
+Results are ordered by last update, oldest first; recursive child listings order each level separately. Array methods accept `offset` and `limit`. Iterators fetch pages on demand and accept `batchSize` and `offset`. Concurrent writes can cause skipped or repeated results.
 
 ## Share a cache
 
 - **In one thread:** use `createCache()` as shown above. No external service is needed.
-- **Between worker threads:** host a shared cache with `createWorkerServer()` and connect with `createWorkerCache()`. See the [worker setup guide](docs/reference.md#providers-and-workers).
-- **Across processes or hosts:** use the [Valkey/Redis provider](packages/memoria-providers-valkey/README.md), which supports Valkey 9+ and Redis 8+ in standalone or cluster mode.
+- **Between worker threads:** host a shared cache with `createWorkerServer()` and connect with `createWorkerCache()`. See the [worker setup guide](docs/reference.md#workers).
+- **Across processes or hosts:** use the [Valkey/Redis cache](packages/memoria-valkey/README.md), which supports Valkey 9+ and Redis 8+ in standalone or cluster mode.
 
 ### Worker threads
 
@@ -183,26 +185,24 @@ try {
 
 Workers connected to the same server share entries. Values crossing threads must support structured clone. Closing a worker cache disconnects that client without closing the server's cache.
 
-Thread-ID connections require Node.js 22.22+ on the 22.x line or 24.6+ on the 24.x line. See the [worker reference](docs/reference.md#providers-and-workers) for supplied message ports and timeout options.
+Thread-ID connections require Node.js 22.22+ on the 22.x line or 24.6+ on the 24.x line. See the [worker reference](docs/reference.md#workers) for supplied message ports and timeout options.
 
 ### Valkey and Redis
 
-Install the additional provider package:
+Install the Valkey cache package:
 
 ```sh
-pnpm add @platformatic/memoria-providers-valkey
+pnpm add @platformatic/memoria-valkey
 ```
 
 ```js
-import { createCache } from '@platformatic/memoria'
-import { createValkeyProvider } from '@platformatic/memoria-providers-valkey'
+import { createValkeyCache } from '@platformatic/memoria-valkey'
 
-const provider = await createValkeyProvider({
+const cache = await createValkeyCache({
   prefix: 'responses',
   connection: { host: '127.0.0.1', port: 6379 },
   ttl: 60_000
 })
-const cache = createCache({ provider, closeProvider: true })
 
 try {
   await cache.set('user:1', { name: 'Ada' })
@@ -211,12 +211,12 @@ try {
 }
 ```
 
-The cache methods stay the same. Configure storage options such as the default TTL on the provider. `closeProvider: true` makes closing this cache close the supplied provider too; supplied providers are otherwise borrowed and must be closed separately.
+The cache methods stay the same. Configure defaults such as TTL directly on `createValkeyCache()`. Closing the cache releases its connections and local copies.
 
-For a mixed worker-thread and Valkey/Redis setup, use `createValkeyServer()` to host a Valkey provider in one thread:
+For a mixed worker-thread and Valkey/Redis setup, use `createValkeyServer()` to host a Valkey cache in one thread:
 
 ```js
-import { createValkeyServer } from '@platformatic/memoria-providers-valkey'
+import { createValkeyServer } from '@platformatic/memoria-valkey'
 
 const server = await createValkeyServer({
   name: 'responses',
@@ -225,9 +225,9 @@ const server = await createValkeyServer({
 })
 ```
 
-Workers connect with `createWorkerCache({ threadId: hostThreadId, name: 'responses' })` as in the worker example above. They share the server's provider, while Valkey/Redis stores the data across processes or hosts. Call `await server.close()` during shutdown; it also closes the provider created by the server.
+Workers connect with `createWorkerCache({ threadId: hostThreadId, name: 'responses' })` as in the worker example above. They share the server's cache, while Valkey/Redis stores the data across processes or hosts. Call `await server.close()` during shutdown; it also closes the cache created by the server.
 
-See the [provider guide](packages/memoria-providers-valkey/README.md) for cluster setup, ACL requirements, local copies, and invalidation tracking.
+See the [Valkey guide](packages/memoria-valkey/README.md) for cluster setup, ACL requirements, local copies, and invalidation tracking.
 
 ## Handle errors
 
@@ -256,8 +256,8 @@ Other common codes include `MEMORIA_INVALID_OPTIONS` for invalid input and `MEMO
 
 ## Documentation
 
-- [API reference](docs/reference.md): methods, options, errors, lifecycle, workers, and custom providers.
-- [Valkey/Redis](packages/memoria-providers-valkey/README.md): installation, connections, tracking, and backend limitations.
+- [API reference](docs/reference.md): methods, options, errors, lifecycle, workers, and custom caches.
+- [Valkey/Redis](packages/memoria-valkey/README.md): installation, connections, tracking, and backend limitations.
 - [Design](docs/design.md): dependency semantics and implementation decisions.
 - [Development](docs/development.md): building, testing, and coverage.
 

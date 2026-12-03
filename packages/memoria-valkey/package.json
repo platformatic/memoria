@@ -1,12 +1,12 @@
 {
-  "name": "@platformatic/memoria-providers-valkey",
+  "name": "@platformatic/memoria-valkey",
   "version": "0.1.0",
   "type": "module",
-  "description": "A Valkey provider for Memoria",
+  "description": "A dependency-aware Valkey and Redis cache for Memoria",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/platformatic/memoria.git",
-    "directory": "packages/memoria-providers-valkey"
+    "directory": "packages/memoria-valkey"
   },
   "files": [
     "dist"

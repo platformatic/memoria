@@ -18,4 +18,4 @@ try {
 }
 ```
 
-Use `createProvider(options)` when you want to construct and share an in-memory provider explicitly. See the [Memoria repository](https://github.com/platformatic/memoria) for the API and setup examples.
+`createCache<T>()` and `createMemoryCache<T>()` return a ready `Cache<T>`. To share it between threads, pass it to `createWorkerServer({ cache })` and connect clients with `createWorkerCache()`. For cross-process storage, use `createValkeyCache()` from `@platformatic/memoria-valkey`. See the [Memoria repository](https://github.com/platformatic/memoria) for the API and setup examples.

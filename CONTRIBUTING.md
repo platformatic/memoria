@@ -19,8 +19,8 @@ pnpm build
 
 The repository uses pnpm workspaces:
 
-- `packages/memoria`: the core cache, in-memory provider, and worker transport.
-- `packages/memoria-providers-valkey`: the Valkey/Redis provider.
+- `packages/memoria`: the cache interfaces, in-memory cache, and worker transport.
+- `packages/memoria-valkey`: the Valkey/Redis cache.
 
 Each package builds into its own `dist` directory. Run the following commands from the repository root unless noted otherwise.
 
@@ -55,7 +55,7 @@ The Compose configuration starts Valkey 9 on `127.0.0.1:6379` and three cluster 
 ```sh
 docker compose up -d --wait
 pnpm build
-pnpm --filter @platformatic/memoria-providers-valkey test
+pnpm --filter @platformatic/memoria-valkey test
 ```
 
 When finished, stop the test services you started:
@@ -64,13 +64,15 @@ When finished, stop the test services you started:
 docker compose down
 ```
 
-Use dedicated test instances, not production or shared services. Integration tests write data, create a temporary ACL user, and disconnect their own named subscribers.
+Use dedicated test instances, not production or shared services. Integration tests write and delete cache data.
 
-To use existing test instances, set `MEMORIA_TEST_SERVER` and `MEMORIA_TEST_CLUSTER` to their endpoint URLs. Defaults are `redis://127.0.0.1:6379` and `redis://127.0.0.1:7001`. See the [provider development guide](packages/memoria-providers-valkey/README.md#development) for more details.
+To use existing test instances, set `MEMORIA_TEST_SERVER` and `MEMORIA_TEST_CLUSTER` to their endpoint URLs. Defaults are `redis://127.0.0.1:6379` and `redis://127.0.0.1:7001`. See the [Valkey development guide](packages/memoria-valkey/README.md#development) for more details.
 
 ### Coverage
 
 Coverage must reach 100% statements, branches, functions, and lines for each source file. Configuration lives in `test/config/c8-config.json`. Reports are written to each package's `coverage/` directory, with an HTML report at `coverage/index.html`.
+
+Name each `*.test.ts` after the source module it covers. Related scenarios can be grouped with `describe`. Integration tests may live under `test/integration/` with the same source basename, so real connections run in a separate process from driver mocks. Support files such as worker fixtures and mock drivers use `.ts` without `.test`.
 
 Run package test suites sequentially to avoid conflicts between integration tests.
 
@@ -141,9 +143,9 @@ check out [this guide](https://github.com/src-d/guide/blob/master/developer-comm
 ## Documentation and help
 
 - [README](README.md): installation and usage examples.
-- [API reference](docs/reference.md): methods, lifecycle, workers, and provider contracts.
+- [API reference](docs/reference.md): methods, lifecycle, workers, and cache contracts.
 - [Design](docs/design.md): dependency semantics and implementation decisions.
-- [Valkey/Redis provider](packages/memoria-providers-valkey/README.md): backend configuration and limitations.
+- [Valkey/Redis cache](packages/memoria-valkey/README.md): backend configuration and limitations.
 - [GitHub issues](https://github.com/platformatic/memoria/issues): bug reports and questions.
 
 Contributions are licensed under the [Apache License, Version 2.0](LICENSE.md).

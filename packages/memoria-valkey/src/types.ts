@@ -1,4 +1,4 @@
-import { type ProviderAPI, type ProviderOptions } from '@platformatic/memoria'
+import { type Cache, type MemoryCacheOptions } from '@platformatic/memoria'
 import type { Cluster, ClusterNode, ClusterOptions, Redis, RedisOptions } from 'iovalkey'
 
 export type Client = Redis | Cluster
@@ -24,7 +24,7 @@ export interface Subscription {
   active: boolean
 }
 
-export interface ValkeyProviderOptions<T = unknown> extends ProviderOptions {
+export interface ValkeyCacheOptions<T = unknown> extends MemoryCacheOptions {
   prefix: string
   connection?: RedisOptions
   cluster?: ClusterOptions
@@ -33,14 +33,14 @@ export interface ValkeyProviderOptions<T = unknown> extends ProviderOptions {
   serializer?: Serializer<T>
 }
 
-export interface NewValkeyServerOptions<T = unknown> extends ValkeyProviderOptions<T> {
+export interface NewValkeyServerOptions<T = unknown> extends ValkeyCacheOptions<T> {
   name: string
-  provider?: never
+  cache?: never
 }
 
 export interface SharedValkeyServerOptions<T = unknown> {
   name: string
-  provider: ProviderAPI<T>
+  cache: Cache<T>
 }
 
 export type ValkeyServerOptions<T = unknown> = NewValkeyServerOptions<T> | SharedValkeyServerOptions<T>

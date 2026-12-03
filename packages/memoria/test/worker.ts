@@ -1,30 +1,18 @@
 import { parentPort, workerData } from 'node:worker_threads'
-import {
-  createProvider,
-  createWorkerServer,
-  Protocol,
-  type ProviderAPI,
-  type ProviderOperation,
-  type ProviderResult
-} from '../src/index.ts'
+import { MemoryCache, createWorkerServer, type Entry } from '../src/index.ts'
 import { attachPort } from './ports.ts'
 
-const inner = createProvider()
-const provider: ProviderAPI = {
-  get status () {
-    return inner.status
-  },
-  async dispatch<O extends ProviderOperation> (operation: O, source: string): Promise<ProviderResult<unknown, O>> {
-    if (workerData === 'hang' && operation.type === Protocol.GET && operation.key === 'wait') {
+class HostedCache extends MemoryCache {
+  override async get (key: string): Promise<Entry | undefined> {
+    if (workerData === 'hang' && key === 'wait') {
       parentPort!.postMessage('waiting')
       await new Promise<void>(() => {})
     }
-    return inner.dispatch(operation, source)
-  },
-  onClose: inner.onClose.bind(inner),
-  close: inner.close.bind(inner)
+    return super.get(key)
+  }
 }
-const server = await createWorkerServer({ name: 'worker', provider, closeProvider: true })
+
+const server = await createWorkerServer({ name: 'worker', cache: new HostedCache(), closeCache: true })
 parentPort!.on('message', async (message): Promise<void> => {
   if (message === 'close') {
     await server.close()

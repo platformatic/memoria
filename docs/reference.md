@@ -1,21 +1,17 @@
 # API reference
 
-Detailed options, lifecycle rules, worker setup, and provider contracts for Memoria. For installation and a first example, start with the [README](../README.md).
-
-The package is ESM with TypeScript declarations. Application code uses `CacheAPI`; providers implement `ProviderAPI`, and servers implement `ServerAPI`.
-
-**Contents:** [Cache](#cache-api) · [Lifecycle](#lifecycle-and-ownership) · [Providers and workers](#providers-and-workers) · [Custom providers](#custom-providers) · [Valkey/Redis](#valkey-and-redis) · [Errors](#errors).
+Memoria is ESM with TypeScript declarations. `Cache<T>` is the common interface implemented by `MemoryCache<T>`, `WorkerCache<T>`, and `ValkeyCache<T>`. `WorkerServer<T>` implements `Server`.
 
 ## Cache API
 
-| Factory                                                      | Result        | Where operations run                                         |
-| ------------------------------------------------------------ | ------------- | ------------------------------------------------------------ |
-| `createCache<T>(options?: CacheOptions<T>)`                  | `CacheAPI<T>` | In a new in-memory provider, or a supplied `ProviderAPI<T>`. |
-| `await createWorkerCache<T>(options: WorkerProviderOptions)` | `CacheAPI<T>` | In the provider hosted by the selected server.               |
+| Factory                                                      | Result     | Implementation                                               |
+| ------------------------------------------------------------ | ---------- | ------------------------------------------------------------ |
+| `createCache<T>(options?: MemoryCacheOptions)`               | `Cache<T>` | Ready in-memory cache.                                       |
+| `createMemoryCache<T>(options?: MemoryCacheOptions)`         | `Cache<T>` | Same as `createCache`.                                       |
+| `await createWorkerCache<T>(options: WorkerCacheOptions)`    | `Cache<T>` | Connected worker client.                                     |
+| `await createValkeyCache<T>(options: ValkeyCacheOptions<T>)` | `Cache<T>` | Connected Valkey cache, from `@platformatic/memoria-valkey`. |
 
-`Cache` itself has no thread ID, port, handshake, or transport timeout. The worker factory connects a `WorkerProvider` and passes it to the same cache implementation.
-
-`CacheOptions` accepts a supplied `provider` and `closeProvider`, or the in-memory provider options described below. Provider defaults such as `ttl` cannot be combined with a supplied provider: configure those on the provider itself.
+Factories return usable instances. No wrapper or separate initialization call is required. The exported `WorkerCache` and `ValkeyCache` constructors are lower-level APIs: call `connect()` before using those instances.
 
 ### Entries and names
 
@@ -36,166 +32,136 @@ Timestamps are Unix milliseconds. `createdAt` survives a rewrite; `updatedAt` re
 
 Names must be well-formed Unicode without `{`, `}`, or `::`. IDs and parent IDs must be non-empty. Empty tags and single colons are valid.
 
-Local in-memory values are passed by reference: mutating an object returned by `get()` changes what subsequent readers see. Values sent between threads must support structured clone.
+In-memory values are passed by reference. Metadata arrays are copied on reads. Values sent between threads must support structured clone.
 
 ### Reading and changing entries
 
-| Method                                                          | Behavior                                                                                                                            |
-| --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| `get(id, options?: GetOptions): Promise<Entry<T> \| undefined>` | Returns a fresh entry, or a stale one with `allowStale: true`. Missing and expired entries return `undefined`.                      |
-| `set(id, value, options?: SetOptions): Promise<void>`           | Creates or fully replaces an entry. A rewrite deletes its descendants; omitted parents and tags are dropped.                        |
-| `delete(id): Promise<void>`                                     | Removes the entry and all descendants, including children that refer to an ID with no entry of its own. Missing IDs are not errors. |
-| `updateValidity(id, expiresAt: number \| null): Promise<void>`  | Changes the absolute expiration without a rewrite. Does nothing for a missing entry. Leaves `updatedAt` and `staleAt` unchanged.    |
+| Method                                 | Behavior                                                                                                                                |
+| -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| `get(id, options?: GetOptions)`        | Returns `Entry<T>` or `undefined`. Stale entries require `allowStale: true`; expired entries are never returned.                        |
+| `set(id, value, options?: SetOptions)` | Creates or fully replaces an entry and invalidates its descendants. Omitted parents and tags are dropped.                               |
+| `delete(id)`                           | Removes the entry and descendants. Missing IDs and virtual parents are supported.                                                       |
+| `updateValidity(id, expiresAt)`        | Changes expiration without rewriting the value. Accepts an absolute safe integer timestamp or `null`. Does nothing for a missing entry. |
 
-`SetOptions` accepts `parentIds?: readonly string[]`, `tags?: readonly string[]`, `ttl?: number`, and `staleTtl?: number`. Parent IDs and tags are deduplicated. A self-parent is ignored; cycles and multiple parents are supported. Tags select entries for lookup and create no dependency.
+All methods return promises. `SetOptions` accepts `parentIds?: readonly string[]`, `tags?: readonly string[]`, `ttl?: number`, and `staleTtl?: number`.
 
-`ttl` is the fresh duration; `staleTtl` is the additional stale duration. Both are non-negative safe integer milliseconds and fall back independently to provider defaults. `ttl: 0` requests a persistent entry. An existing parent's expiration can still shorten it.
+Parent IDs and tags are deduplicated. Self-parents are ignored; cycles and multiple parents are supported. Deleting any parent invalidates its descendants. Tags create no dependency.
 
-A newly created parent also bounds entries that already name it. Lowering a deadline propagates to descendants that would outlive it; raising it is capped by existing parents and never extends descendants. Expiration itself does not cascade.
+`ttl` is the fresh duration and `staleTtl` is the additional stale duration, both in non-negative safe integer milliseconds. Each falls back independently to the cache default. `ttl: 0` requests persistence, subject to existing parent deadlines.
+
+A newly created parent bounds entries that already name it. Lowering expiration propagates to descendants that would outlive it. Raising expiration is capped by parents and never extends descendants. Validity updates leave `createdAt`, `updatedAt`, and `staleAt` unchanged. Expiration itself does not cascade.
 
 ### Listing and iterating
 
-| Array method                                         | Async iterator counterpart                                | Selection                                                  |
-| ---------------------------------------------------- | --------------------------------------------------------- | ---------------------------------------------------------- |
-| `list(options?: ListOptions)`                        | `listIterator(options?: IteratorOptions)`                 | All entries                                                |
-| `listByTags(tags: TagFilter, options?: ListOptions)` | `listByTagsIterator(tags, options?: IteratorOptions)`     | Entries matching the filter                                |
-| `children(id, options?: ChildrenOptions)`            | `childrenIterator(id, options?: ChildrenIteratorOptions)` | Direct children, or all descendants with `recursive: true` |
+| Array method                                  | Async iterator counterpart                                |
+| --------------------------------------------- | --------------------------------------------------------- |
+| `list(options?: BaseListOptions)`             | `listIterator(options?: IteratorOptions)`                 |
+| `listByTags(tags, options?: BaseListOptions)` | `listByTagsIterator(tags, options?: IteratorOptions)`     |
+| `children(id, options?: ChildrenOptions)`     | `childrenIterator(id, options?: ChildrenIteratorOptions)` |
 
-Array methods return `Promise<ListItem<T, O>[]>`; iterators return `AsyncIterableIterator<ListItem<T, O>>`, where `O` is the options type. By default each item is an ID. With `withValues: true` it is an `Entry<T>`.
+Array methods return `Promise<ListItem<T, O>[]>`. Iterators yield the same item type. By default an item is an ID; `withValues: true` returns `Entry<T>`.
 
-| Option       | Default | Meaning                                                                                          |
-| ------------ | ------- | ------------------------------------------------------------------------------------------------ |
-| `withValues` | `false` | Include metadata and values.                                                                     |
-| `expired`    | `false` | Include expired entries still physically present in memory. Stale entries are already included.  |
-| `recursive`  | `false` | Children only. Each descendant appears once in a recursive listing; the starting ID is excluded. |
-| `batchSize`  | `10`    | Iterators only; positive safe integer.                                                           |
-| `offset`     | `0`     | Iterators only; non-negative safe integer.                                                       |
+| Option       | Default                   | Meaning                                                                                                  |
+| ------------ | ------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `withValues` | `false`                   | Include metadata and values.                                                                             |
+| `expired`    | `false`                   | Include expired entries still physically present in memory. Stale entries are included normally.         |
+| `recursive`  | `false`                   | Children only: visit all descendants, once each, excluding the starting ID.                              |
+| `offset`     | `0`                       | Skip this many results; non-negative safe integer.                                                       |
+| `limit`      | `Number.MAX_SAFE_INTEGER` | Array methods: maximum result count; non-negative safe integer, including zero.                          |
+| `batchSize`  | `10`                      | Iterators: number of items fetched per page; positive safe integer. Iterators continue until exhaustion. |
 
-`TagFilter` is `readonly (string | readonly string[])[]`: outer items are alternatives; tags within an inner array must all match. An empty group or filter matches nothing.
+`ListOptions` is the wire-operation shape with required `offset` and `limit`; application-facing array methods use `BaseListOptions` or `ChildrenOptions`.
 
 ```ts
-// Entries tagged "public", or tagged both "user" and "profile".
+const page = await cache.list({ offset: 20, limit: 10, withValues: true })
 for await (const entry of cache.listByTagsIterator(['public', ['user', 'profile']], { withValues: true })) {
   console.log(entry.id, entry.updatedAt)
 }
 ```
 
-Results are ordered by `updatedAt`, oldest first. Recursive children are ordered within each level. Iterators fetch pages on demand without a provider-side cursor. Concurrent writes can cause skipped or repeated results. A rewrite is not atomic, and concurrent modifications are not isolated.
+`TagFilter` is `readonly (string | readonly string[])[]`: outer items are alternatives; an inner array requires every tag. An empty group or filter matches nothing.
+
+Results are ordered by `updatedAt`, oldest first. Recursive children are ordered within each level. Iterators request pages without retaining a backend cursor. Concurrent changes can cause skipped or repeated items. Listings are not snapshots.
 
 ## Lifecycle and ownership
 
-Factories return ready instances. Use `await` for factories that establish connections or start a server; do not make a separate lifecycle call afterward.
+Both `Cache` and `Server` expose `id`, `status`, and `close()`. Each instance has its own ID. Status is `ready`, `closing`, or `closed`.
 
-| Member                   | Contract                                                                                                                                                                               |
-| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `id: string`             | Available on `CacheAPI` and `ServerAPI`. Identifies the instance for its lifetime. Two caches sharing a provider have different IDs.                                                   |
-| `status`                 | `ready`, `closing`, or `closed`.                                                                                                                                                       |
-| `close(): Promise<void>` | Rejects new operations, drains accepted work, and releases owned resources. Repeated calls share a promise. A closed instance cannot be reopened.                                      |
-| `onClose(listener)`      | Available on `CacheAPI` and `ProviderAPI`. Returns an unsubscribe function. The listener runs after closure, receiving `undefined` on success or an error on failure or disconnection. |
+Closing rejects new work, drains accepted operations, and releases owned resources. Repeated calls return the same promise. A closed instance cannot be reopened.
 
-Close listeners must handle their own errors. Notifications use `EventEmitter` with `captureRejections: true`, without an internal `error` handler. Synchronous throws propagate from emission and stop subsequent listeners. Rejected listener promises emit an unhandled `error` event, which normally terminates the Node.js process. Listener promises are not awaited.
+`Cache.onClose(listener)` returns an unsubscribe function. The listener receives `undefined` on success or the closure/disconnection error. Listener promises are not awaited. Synchronous throws stop later listeners; rejected listener promises emit an unhandled `error` event, normally terminating the process. Listeners must handle their own failures.
 
-A cache or server always owns a provider it creates internally. A supplied provider is borrowed by default. Set `closeProvider: true` to transfer its shutdown responsibility:
+A worker server owns a cache it creates internally. A supplied cache is borrowed unless `closeCache: true` transfers shutdown responsibility:
 
 ```ts
-import { createCache, createProvider } from '@platformatic/memoria'
+import { createMemoryCache, createWorkerServer } from '@platformatic/memoria'
 
-const provider = createProvider({ maxEntries: 1000 })
-const cache = createCache({ provider, closeProvider: true })
-await cache.close() // Also closes provider.
+const cache = createMemoryCache({ maxEntries: 1000 })
+const server = await createWorkerServer({ cache, closeCache: true })
+await server.close() // Also closes cache.
 ```
 
-`createWorkerCache()` owns its worker provider. Closing that cache closes its connection, not the server's provider.
+When borrowing, close the server before closing its cache. Closing a `WorkerCache` disconnects only that client; it does not close the server or its cache.
 
-When sharing a borrowed provider, close the caches and server before closing the provider. Cache close listeners are notified after owned-provider cleanup finishes.
+## Memory cache options
 
-## Providers and workers
+| Option                 | Default   | Meaning                                                                                   |
+| ---------------------- | --------- | ----------------------------------------------------------------------------------------- |
+| `ttl`                  | `0`       | Fresh duration in milliseconds.                                                           |
+| `staleTtl`             | `0`       | Additional stale duration in milliseconds.                                                |
+| `maxEntries`           | Unlimited | Reject a new ID with `MEMORIA_FULL` if reclaiming expired entries does not free capacity. |
+| `expirationResolution` | `1`       | Cleanup granularity in milliseconds; zero also uses 1 ms.                                 |
 
-`createProvider<T>(options?: ProviderOptions)` returns a ready in-memory `ProviderAPI<T>`, implemented by `MemoryProvider<T>`. `ProviderAPI` retains the same naming convention as `CacheAPI` and `ServerAPI`.
+All numeric options are non-negative safe integers. Live entries are not evicted to make room.
 
-| Provider option        | Default   | Meaning                                                                         |
-| ---------------------- | --------- | ------------------------------------------------------------------------------- |
-| `ttl`                  | `0`       | Default fresh duration in milliseconds.                                         |
-| `staleTtl`             | `0`       | Default additional stale duration in milliseconds.                              |
-| `maxEntries`           | Unlimited | A new ID fails with `MEMORIA_FULL` if expired entries cannot free enough space. |
-| `expirationResolution` | `1` ms    | Granularity of in-memory cleanup; `0` also uses 1 ms.                           |
+## Workers
 
-All numeric provider options accept non-negative safe integers.
-
-`await createWorkerServer<T>(options?: ServerOptions<T>)` starts a server in the calling thread and returns `ServerAPI`. It uses a new in-memory provider by default. Pass `{ provider }` to expose an existing ready provider, and `closeProvider: true` only if the server should close it.
+`await createWorkerServer<T>(options?: ServerOptions<T>)` returns `Server` and starts listening in the calling thread. Its options are `name?: string`, `cache?: Cache<T>`, and `closeCache?: boolean`. By default it creates a `MemoryCache`.
 
 ```ts
-// In the host thread:
+// Host thread:
 import { createWorkerServer } from '@platformatic/memoria'
-
 const server = await createWorkerServer({ name: 'responses' })
-// During shutdown:
-await server.close()
-```
 
-```ts
-// In a connecting thread, while the host server is running:
+// Connecting thread:
 import { createWorkerCache } from '@platformatic/memoria'
-
 const cache = await createWorkerCache({ threadId: hostThreadId, name: 'responses' })
-try {
-  await cache.set('worker:status', 'ready')
-} finally {
-  await cache.close()
-}
 ```
 
-For lower-level composition, `await createWorkerProvider<T>(options)` returns a connected `ProviderAPI<T>` that can be supplied to `createCache()`.
+`WorkerCacheOptions` requires exactly one of `threadId` and `messagePort`. A supplied port must already have the server attached at its other end. The factory still waits for readiness; there is no public port-manufacturing hook.
 
-`WorkerProviderOptions` requires exactly one of `threadId` and `messagePort`. A supplied port must already have a server attached at its other end. The factory still waits for the server's readiness confirmation. There is no public server method for manufacturing ports.
+`name` defaults to `'default'` and is valid only with `threadId`. Thread-ID routing requires `postMessageToThread` (Node.js 22.22+ on 22.x or 24.6+ on 24.x). `connectTimeout` defaults to 5000 ms; `requestTimeout` is disabled unless supplied. Both accept non-negative safe integer milliseconds.
 
-`name` defaults to `'default'` and applies only with `threadId`. The thread-ID path uses `postMessageToThread` (Node.js 22.22+ on the 22.x line or 24.6+ on the 24.x line). `connectTimeout` defaults to 5000 ms; `requestTimeout` is disabled unless supplied. Both accept non-negative safe integer milliseconds.
+A failed handshake closes the acquired connection. An unexpected disconnect rejects pending requests with `MEMORIA_DISCONNECTED` and closes the cache. A timed-out operation may still change data. There is no automatic discovery, worker creation, reconnection, or retry.
 
-A failed handshake rejects the factory and releases its resources. An unexpected disconnect rejects pending requests with `MEMORIA_DISCONNECTED` and closes the cache. A timed-out operation may still have changed data. There is no automatic discovery, worker creation, reconnection, or retry by these factories.
+The server keeps its host thread alive. Idle worker clients and in-memory expiration timers do not.
 
-The server keeps its host thread alive until closed. An in-memory provider timer or idle remote cache does not keep its thread alive.
+## Custom caches
 
-## Custom providers
+Implement `Cache<T>` or decorate an existing cache and pass it to `createWorkerServer({ cache })`. Implement the full API, including paginated lists, iterators, lifecycle, and close notifications. Preserve dependency and expiration semantics. No inheritance is required.
 
-Implement `ProviderAPI<T>` or wrap an existing implementation. Pass it to `createCache({ provider })` or `createWorkerServer({ provider })`. The contract is structural: providers need not inherit from a Memoria class or share its internal state.
-
-| Member                        | Responsibility                                                                                                                       |
-| ----------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
-| `status`                      | Report the provider's lifecycle state. A supplied provider must already be ready.                                                    |
-| `dispatch(operation, source)` | Execute a typed `ProviderOperation<T>` and return its corresponding `ProviderResult<T, O>`. The source identifies the initiating cache. |
-| `onClose(listener)`           | Observe completed shutdown; return an unsubscribe function.                                                                          |
-| `close()`                     | Reject new operations, drain accepted work, and close owned resources once.                                                          |
-
-`ProviderOperation` covers get, set, delete, validity changes, and the three listing operations. Operation discriminants use `Protocol` constants. Listing operations receive explicit `offset` and `limit`; each dispatch returns one page. `Cache` builds iterators from these pages.
-
-Compose application-specific adapters around `CacheAPI` for additional application methods. A provider wrapper can intercept standard operations and delegate the rest through `dispatch()`. It must preserve cache semantics, lifecycle notifications, and ownership.
-
-There are no subclass extension hooks. Traversal, local indexing, cleanup, serialization, and transport handlers are private implementation details. The current operation union does not define a custom-request extension mechanism.
+There is no public operation dispatcher. Wire `Operation` and `Response` types describe the worker transport; they are not storage extension points. Indexing, traversal, serialization, and transport handlers are private.
 
 ## Valkey and Redis
 
-For sharing entries across processes or hosts, use [`@platformatic/memoria-providers-valkey`](../packages/memoria-providers-valkey/README.md).
-
-That package documents installation, ready-to-use provider and server factories, connection options, tracking, serialization, and the backend's limitations. Its [design notes](../packages/memoria-providers-valkey/DESIGN.md) describe keys, indexes, and cluster behavior.
+See [`@platformatic/memoria-valkey`](../packages/memoria-valkey/README.md) for connections, tracking, serialization, and server composition, and its [design](../packages/memoria-valkey/DESIGN.md) for storage details.
 
 ## Errors
 
-Check `error.code` rather than matching message text or relying on `instanceof` across workers. `new MemoriaError(message, code, cause?)` retains an underlying cause when supplied. Remote errors carry their code explicitly.
+Check `error.code`; do not rely on `instanceof` across workers. `MemoriaError(message, code, cause?)` retains underlying failures. Worker replies carry error codes explicitly.
 
-| Code                            | Meaning                                                                                        |
-| ------------------------------- | ---------------------------------------------------------------------------------------------- |
-| `MEMORIA_INVALID_OPTIONS`       | Invalid name, duration, pagination argument, or option combination.                            |
-| `MEMORIA_NOT_CONNECTED`         | A lower-level connection-bearing provider was used before it was ready. Use the async factory. |
-| `MEMORIA_CLOSED`                | Operation during or after closure.                                                             |
-| `MEMORIA_INITIALIZATION_FAILED` | Server setup failed, or worker-cache construction and its cleanup both failed.                 |
-| `MEMORIA_CONNECT_FAILED`        | Could not connect to a server or confirm readiness before the deadline.                        |
-| `MEMORIA_DISCONNECTED`          | The connection closed while in use.                                                            |
-| `MEMORIA_TIMEOUT`               | No reply before the request deadline. The operation is not rolled back.                        |
-| `MEMORIA_UNKNOWN_MESSAGE`       | The operation type is unsupported.                                                             |
-| `MEMORIA_SERIALIZATION_FAILED`  | A wire message could not be cloned or decoded.                                                 |
-| `MEMORIA_FULL`                  | A new ID would exceed in-memory capacity after expired entries were reclaimed.                 |
-| `MEMORIA_CLOSE_FAILED`          | Resource cleanup failed; inspect `cause`.                                                      |
+| Code                            | Meaning                                                                                     |
+| ------------------------------- | ------------------------------------------------------------------------------------------- |
+| `MEMORIA_INVALID_OPTIONS`       | Invalid names, durations, pagination, or option combinations.                               |
+| `MEMORIA_NOT_CONNECTED`         | A connection-bearing class was used before `connect()` completed. Prefer its async factory. |
+| `MEMORIA_CLOSED`                | Operation during or after closure.                                                          |
+| `MEMORIA_INITIALIZATION_FAILED` | Server startup failed.                                                                      |
+| `MEMORIA_CONNECT_FAILED`        | Connection or readiness failed.                                                             |
+| `MEMORIA_DISCONNECTED`          | The connection was lost.                                                                    |
+| `MEMORIA_TIMEOUT`               | No reply before the request deadline; remote work is not rolled back.                       |
+| `MEMORIA_UNKNOWN_MESSAGE`       | Unsupported wire operation.                                                                 |
+| `MEMORIA_SERIALIZATION_FAILED`  | A message or value could not be cloned or decoded.                                          |
+| `MEMORIA_FULL`                  | In-memory capacity exhausted.                                                               |
+| `MEMORIA_CLOSE_FAILED`          | Resource cleanup failed; inspect `cause`.                                                   |
 
-Backend-specific errors are documented by the provider package.
-
-If `createWorkerCache()` fails to construct a cache, it closes the connected provider and rethrows the original error. If cleanup also fails, it rejects with an `AggregateError` carrying `code: 'MEMORIA_INITIALIZATION_FAILED'`. Its `errors` array contains the construction error first and the cleanup error second.
+Backend-specific errors are documented by the Valkey package. Its server factory retains simultaneous startup and cleanup failures in an `AggregateError` cause.

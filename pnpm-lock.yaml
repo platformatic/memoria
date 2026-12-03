@@ -203,7 +203,7 @@ importers:
         specifier: ^0.40.8
         version: 0.40.8
 
-  packages/memoria-providers-valkey:
+  packages/memoria-valkey:
     dependencies:
       iovalkey:
         specifier: ^0.4.0

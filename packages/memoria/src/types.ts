@@ -43,22 +43,23 @@ export interface SetOptions {
   staleTtl?: number
 }
 
-export interface ListOptions {
+export interface BaseListOptions {
   withValues?: boolean
   expired?: boolean
+  offset?: number
+  limit?: number
 }
 
-export interface ChildrenOptions extends ListOptions {
+export interface ChildrenOptions extends BaseListOptions {
   recursive?: boolean
 }
 
-// Providers return one page; caches build iterators from successive pages.
-export interface ProviderListOptions extends ChildrenOptions {
+export interface ListOptions extends ChildrenOptions {
   offset: number
   limit: number
 }
 
-export interface IteratorOptions extends ListOptions {
+export interface IteratorOptions extends BaseListOptions {
   batchSize?: number
   offset?: number
 }
@@ -89,24 +90,24 @@ export interface UpdateValidityOperation {
 
 export interface ListOperation {
   type: typeof Protocol.LIST
-  options: ProviderListOptions
+  options: ListOptions
 }
 
 export interface ListByTagsOperation {
   type: typeof Protocol.LIST_BY_TAGS
   tags: TagFilter
-  options: ProviderListOptions
+  options: ListOptions
 }
 
 export interface ChildrenOperation {
   type: typeof Protocol.CHILDREN
   key: string
-  options: ProviderListOptions
+  options: ListOptions
 }
 
 export interface ChildrenIteratorOptions extends IteratorOptions, ChildrenOptions {}
 
-export type ListItem<T, O extends ListOptions> = O extends { withValues: true }
+export type ListItem<T, O extends BaseListOptions> = O extends { withValues: true }
   ? Entry<T>
   : 'withValues' extends keyof O
     ? true extends O['withValues']
@@ -114,7 +115,7 @@ export type ListItem<T, O extends ListOptions> = O extends { withValues: true }
       : string
     : string
 
-export type ProviderOperation<T = unknown> =
+export type Operation<T = unknown> =
 
     | GetOperation
     | SetOperation<T>
@@ -124,7 +125,7 @@ export type ProviderOperation<T = unknown> =
     | ListByTagsOperation
     | ChildrenOperation
 
-export type ProviderResult<T, O extends ProviderOperation<T>> = O extends GetOperation
+export type Response<T, O extends Operation<T>> = O extends GetOperation
   ? Entry<T> | undefined
   : O extends ListOperation | ListByTagsOperation | ChildrenOperation
     ? ListItem<T, O['options']>[]
@@ -158,15 +159,7 @@ export interface ConnectRequest {
   port: MessagePort
 }
 
-export interface ProviderAPI<T = unknown> {
-  readonly status: LifecycleStatus
-
-  dispatch<O extends ProviderOperation<T>> (operation: O, source: string): Promise<ProviderResult<T, O>>
-  onClose (listener: CloseListener): Unsubscribe
-  close (): Promise<void>
-}
-
-export interface CacheAPI<T = unknown> {
+export interface Cache<T = unknown> {
   readonly id: string
   readonly status: LifecycleStatus
 
@@ -174,8 +167,8 @@ export interface CacheAPI<T = unknown> {
   set (key: string, value: T, options?: SetOptions): Promise<void>
   delete (key: string): Promise<void>
   updateValidity (key: string, expiresAt: number | null): Promise<void>
-  list<O extends ListOptions = {}> (options?: O): Promise<ListItem<T, O>[]>
-  listByTags<O extends ListOptions = {}> (tags: TagFilter, options?: O): Promise<ListItem<T, O>[]>
+  list<O extends BaseListOptions = {}> (options?: O): Promise<ListItem<T, O>[]>
+  listByTags<O extends BaseListOptions = {}> (tags: TagFilter, options?: O): Promise<ListItem<T, O>[]>
   children<O extends ChildrenOptions = {}> (key: string, options?: O): Promise<ListItem<T, O>[]>
   listIterator<O extends IteratorOptions = {}> (options?: O): AsyncIterableIterator<ListItem<T, O>>
   listByTagsIterator<O extends IteratorOptions = {}> (
@@ -191,21 +184,21 @@ export interface CacheAPI<T = unknown> {
   close (): Promise<void>
 }
 
-export interface ServerAPI {
+export interface Server {
   readonly id: string
   readonly status: LifecycleStatus
 
   close (): Promise<void>
 }
 
-export interface ProviderOptions {
+export interface MemoryCacheOptions {
   ttl?: number
   staleTtl?: number
   maxEntries?: number
   expirationResolution?: number
 }
 
-export interface WorkerProviderOptions {
+export interface WorkerCacheOptions {
   threadId?: number
   messagePort?: MessagePort
   name?: string
@@ -213,13 +206,8 @@ export interface WorkerProviderOptions {
   requestTimeout?: number
 }
 
-export interface CacheOptions<T = unknown> extends ProviderOptions {
-  provider?: ProviderAPI<T>
-  closeProvider?: boolean
-}
-
 export interface ServerOptions<T = unknown> {
-  provider?: ProviderAPI<T>
-  closeProvider?: boolean
+  cache?: Cache<T>
+  closeCache?: boolean
   name?: string
 }

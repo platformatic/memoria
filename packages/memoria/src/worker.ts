@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { MessageChannel, MessagePort, postMessageToThread } from 'node:worker_threads'
-import { MemoryProvider } from './provider.ts'
+import { MemoryCache } from './cache.ts'
 import {
   kPortClosingListener,
   kPortMessagingListener,
@@ -10,37 +10,50 @@ import {
   type PortWithListeners
 } from './shared.ts'
 import type {
+  BaseListOptions,
+  Cache,
+  ChildrenIteratorOptions,
+  ChildrenOptions,
   CloseListener,
   ConnectRequest,
+  Entry,
+  GetOptions,
+  IteratorOptions,
   LifecycleStatus,
-  ProviderAPI,
-  ProviderOperation,
-  ProviderResult,
+  ListItem,
+  Operation,
+  Response,
   SerializedMessage,
-  ServerAPI,
+  Server,
   ServerOptions,
-  Message as WireMessage,
+  SetOptions,
+  TagFilter,
   Unsubscribe,
-  WorkerProviderOptions
+  Message as WireMessage,
+  WorkerCacheOptions
 } from './types.ts'
 
-export class Server<T = unknown> implements ServerAPI {
+interface Pending extends PromiseWithResolvers<unknown> {
+  timer?: NodeJS.Timeout
+}
+
+export class WorkerServer<T = unknown> implements Server {
   #id: string
   #status: LifecycleStatus
   #closePromise?: Promise<void>
-  #provider: ProviderAPI<T>
-  #closeProvider: boolean
+  #cache: Cache<T>
+  #closeCache: boolean
   #name: string
   #ports: Set<PortWithListeners>
   #requests: Set<Promise<void>>
   #accept: (message: unknown) => void
   #keepAlive?: MessageChannel
 
-  constructor ({ provider, closeProvider = false, name = 'default' }: ServerOptions<T> = {}) {
+  constructor ({ cache, closeCache = false, name = 'default' }: ServerOptions<T> = {}) {
     this.#id = randomUUID()
     this.#status = 'ready'
-    this.#provider = provider ?? new MemoryProvider<T>()
-    this.#closeProvider = provider === undefined || closeProvider
+    this.#cache = cache ?? new MemoryCache<T>()
+    this.#closeCache = cache === undefined || closeCache
     this.#name = name
     this.#ports = new Set()
     this.#requests = new Set()
@@ -69,9 +82,8 @@ export class Server<T = unknown> implements ServerAPI {
   }
 
   #startListening (): void {
-    const providerStatus = this.#provider.status
-    if (providerStatus !== 'ready') {
-      throw new MemoriaError('The provider is closed.', 'MEMORIA_CLOSED')
+    if (this.#cache.status !== 'ready') {
+      throw new MemoriaError('The cache is closed.', 'MEMORIA_CLOSED')
     }
 
     try {
@@ -86,8 +98,8 @@ export class Server<T = unknown> implements ServerAPI {
       process.off('workerMessage', this.#accept)
       this.#keepAlive?.port1.close()
       this.#keepAlive?.port2.close()
-      if (this.#closeProvider) {
-        this.#provider.close().catch((error): void => process.emitWarning(error))
+      if (this.#closeCache) {
+        this.#cache.close().catch((error): void => process.emitWarning(error))
       }
       throw new MemoriaError('The server could not be started.', 'MEMORIA_INITIALIZATION_FAILED', cause)
     }
@@ -111,8 +123,8 @@ export class Server<T = unknown> implements ServerAPI {
           port.close()
         }
       } finally {
-        if (this.#closeProvider) {
-          await this.#provider.close()
+        if (this.#closeCache) {
+          await this.#cache.close()
         }
       }
     } catch (cause) {
@@ -154,7 +166,36 @@ export class Server<T = unknown> implements ServerAPI {
         throw new MemoriaError('The request source must be a string.', 'MEMORIA_INVALID_OPTIONS')
       }
 
-      const result = await this.#provider.dispatch(message as ProviderOperation<T>, message.source)
+      const operation = message as Operation<T>
+      let result: Entry<T> | (string | Entry<T>)[] | void
+
+      // Translate wire requests into cache calls at the transport boundary.
+      switch (operation.type) {
+        case Protocol.GET:
+          result = await this.#cache.get(operation.key, operation.options)
+          break
+        case Protocol.SET:
+          result = await this.#cache.set(operation.key, operation.value, operation.options)
+          break
+        case Protocol.DELETE:
+          result = await this.#cache.delete(operation.key)
+          break
+        case Protocol.UPDATE_VALIDITY:
+          result = await this.#cache.updateValidity(operation.key, operation.expiresAt)
+          break
+        case Protocol.LIST:
+          result = await this.#cache.list(operation.options)
+          break
+        case Protocol.LIST_BY_TAGS:
+          result = await this.#cache.listByTags(operation.tags, operation.options)
+          break
+        case Protocol.CHILDREN:
+          result = await this.#cache.children(operation.key, operation.options)
+          break
+        default:
+          throw new MemoriaError('The cache request type is unknown.', 'MEMORIA_UNKNOWN_MESSAGE')
+      }
+
       this.#send(port, { type: Protocol.RESPONSE, id, result })
     } catch (error) {
       if (id === undefined) {
@@ -222,16 +263,9 @@ export class Server<T = unknown> implements ServerAPI {
   }
 }
 
-export async function createWorkerServer<T = unknown> (options?: ServerOptions<T>): Promise<ServerAPI> {
-  return new Server<T>(options)
-}
-
-interface Pending extends PromiseWithResolvers<unknown> {
-  timer?: NodeJS.Timeout
-}
-
-export class WorkerProvider<T = unknown> implements ProviderAPI<T> {
-  #options: WorkerProviderOptions
+export class WorkerCache<T = unknown> implements Cache<T> {
+  #id: string
+  #options: WorkerCacheOptions
   #port: MessagePort
   #channel?: MessageChannel
   #status: LifecycleStatus
@@ -245,7 +279,7 @@ export class WorkerProvider<T = unknown> implements ProviderAPI<T> {
   #onMessage: (raw: unknown) => void
   #onClose: () => void
 
-  constructor (options: WorkerProviderOptions) {
+  constructor (options: WorkerCacheOptions) {
     if ((options.threadId === undefined) === (options.messagePort === undefined)) {
       throw new MemoriaError('Exactly one of threadId or messagePort is required.', 'MEMORIA_INVALID_OPTIONS')
     }
@@ -259,6 +293,7 @@ export class WorkerProvider<T = unknown> implements ProviderAPI<T> {
       }
     }
 
+    this.#id = randomUUID()
     this.#options = { ...options }
     this.#status = 'ready'
     this.#connected = false
@@ -271,11 +306,85 @@ export class WorkerProvider<T = unknown> implements ProviderAPI<T> {
     this.#port = options.messagePort ?? this.#channel!.port1
   }
 
+  get id (): string {
+    return this.#id
+  }
+
   get status (): LifecycleStatus {
     return this.#status
   }
 
-  async dispatch<O extends ProviderOperation<T>> (operation: O, source: string): Promise<ProviderResult<T, O>> {
+  get (key: string, options?: GetOptions): Promise<Entry<T> | undefined> {
+    return this.#request({ type: Protocol.GET, key, options })
+  }
+
+  set (key: string, value: T, options?: SetOptions): Promise<void> {
+    return this.#request({ type: Protocol.SET, key, value, options })
+  }
+
+  delete (key: string): Promise<void> {
+    return this.#request({ type: Protocol.DELETE, key })
+  }
+
+  updateValidity (key: string, expiresAt: number | null): Promise<void> {
+    return this.#request({ type: Protocol.UPDATE_VALIDITY, key, expiresAt })
+  }
+
+  list<O extends BaseListOptions = {}> (options?: O): Promise<ListItem<T, O>[]> {
+    return this.#request({
+      type: Protocol.LIST,
+      options: { ...options, offset: options?.offset ?? 0, limit: options?.limit ?? Number.MAX_SAFE_INTEGER }
+    }) as Promise<ListItem<T, O>[]>
+  }
+
+  listByTags<O extends BaseListOptions = {}> (tags: TagFilter, options?: O): Promise<ListItem<T, O>[]> {
+    return this.#request({
+      type: Protocol.LIST_BY_TAGS,
+      tags,
+      options: { ...options, offset: options?.offset ?? 0, limit: options?.limit ?? Number.MAX_SAFE_INTEGER }
+    }) as Promise<ListItem<T, O>[]>
+  }
+
+  children<O extends ChildrenOptions = {}> (key: string, options?: O): Promise<ListItem<T, O>[]> {
+    return this.#request({
+      type: Protocol.CHILDREN,
+      key,
+      options: { ...options, offset: options?.offset ?? 0, limit: options?.limit ?? Number.MAX_SAFE_INTEGER }
+    }) as Promise<ListItem<T, O>[]>
+  }
+
+  listIterator<O extends IteratorOptions = {}> (options?: O): AsyncIterableIterator<ListItem<T, O>> {
+    return this.#iterate(
+      (offset, limit): Promise<ListItem<T, O>[]> =>
+        this.list({ ...options, offset, limit }) as Promise<ListItem<T, O>[]>,
+      options
+    )
+  }
+
+  listByTagsIterator<O extends IteratorOptions = {}> (
+    tags: TagFilter,
+    options?: O
+  ): AsyncIterableIterator<ListItem<T, O>> {
+    return this.#iterate(
+      (offset, limit): Promise<ListItem<T, O>[]> =>
+        this.listByTags(tags, { ...options, offset, limit }) as Promise<ListItem<T, O>[]>,
+      options
+    )
+  }
+
+  childrenIterator<O extends ChildrenIteratorOptions = {}> (
+    key: string,
+    options?: O
+  ): AsyncIterableIterator<ListItem<T, O>> {
+    return this.#iterate(
+      (offset, limit): Promise<ListItem<T, O>[]> =>
+        this.children(key, { ...options, offset, limit }) as Promise<ListItem<T, O>[]>,
+      options
+    )
+  }
+
+  // Correlate each wire request with its response and keep the port alive until it settles.
+  async #request<O extends Operation<T>> (operation: O): Promise<Response<T, O>> {
     this.#assertReady()
 
     const id = ++this.#sequence
@@ -290,12 +399,12 @@ export class WorkerProvider<T = unknown> implements ProviderAPI<T> {
           this.#options.requestTimeout
         )
       }
-      this.#send({ ...operation, id, source })
+      this.#send({ ...operation, id, source: this.id })
     } catch (cause) {
       this.#settle(id, 'reject', cause)
     }
 
-    return (await pending.promise) as ProviderResult<T, O>
+    return (await pending.promise) as Response<T, O>
   }
 
   onClose (listener: CloseListener): Unsubscribe {
@@ -311,7 +420,7 @@ export class WorkerProvider<T = unknown> implements ProviderAPI<T> {
       this.#status = 'closing'
       this.#closePromise = this.#closeResources()
         .catch((cause): never => {
-          this.#closeError = new MemoriaError('The worker provider could not be closed.', 'MEMORIA_CLOSE_FAILED', cause)
+          this.#closeError = new MemoriaError('The worker cache could not be closed.', 'MEMORIA_CLOSE_FAILED', cause)
           throw this.#closeError
         })
         .finally((): void => {
@@ -355,7 +464,7 @@ export class WorkerProvider<T = unknown> implements ProviderAPI<T> {
       // Delivery of a port does not mean the requested server accepted the connection.
       await ready.promise
       if (this.#status !== 'ready') {
-        throw this.#closeError ?? new MemoriaError('The worker provider is closed.', 'MEMORIA_CLOSED')
+        throw this.#closeError ?? new MemoriaError('The worker cache is closed.', 'MEMORIA_CLOSED')
       }
       this.#connected = true
       this.#port.unref()
@@ -369,10 +478,10 @@ export class WorkerProvider<T = unknown> implements ProviderAPI<T> {
 
   #assertReady (): void {
     if (this.#status !== 'ready') {
-      throw new MemoriaError('The worker provider is closed.', 'MEMORIA_CLOSED')
+      throw new MemoriaError('The worker cache is closed.', 'MEMORIA_CLOSED')
     }
     if (!this.#connected) {
-      throw new MemoriaError('The worker provider is not connected.', 'MEMORIA_NOT_CONNECTED')
+      throw new MemoriaError('The worker cache is not connected.', 'MEMORIA_NOT_CONNECTED')
     }
   }
 
@@ -456,17 +565,47 @@ export class WorkerProvider<T = unknown> implements ProviderAPI<T> {
       throw new MemoriaError('The message could not be sent over the port.', 'MEMORIA_SERIALIZATION_FAILED', cause)
     }
   }
+
+  // eslint-disable-next-line @stylistic/generator-star-spacing
+  async *#iterate<O extends IteratorOptions> (
+    page: (offset: number, limit: number) => Promise<ListItem<T, O>[]>,
+    options?: O
+  ): AsyncIterableIterator<ListItem<T, O>> {
+    const batchSize = options?.batchSize ?? 10
+    let offset = options?.offset ?? 0
+    if (!Number.isSafeInteger(batchSize) || batchSize <= 0 || !Number.isSafeInteger(offset) || offset < 0) {
+      throw new MemoriaError(
+        'The batchSize must be a positive safe integer, and the offset must be a non-negative safe integer.',
+        'MEMORIA_INVALID_OPTIONS'
+      )
+    }
+
+    // Fetch pages independently so an abandoned iterator holds no pending request.
+    while (true) {
+      const items = await page(offset, batchSize)
+      // eslint-disable-next-line @stylistic/yield-star-spacing
+      yield* items
+      if (items.length < batchSize) {
+        return
+      }
+      offset += items.length
+    }
+  }
 }
 
-export async function createWorkerProvider<T = unknown> (options: WorkerProviderOptions): Promise<ProviderAPI<T>> {
-  const provider = new WorkerProvider<T>(options)
+export async function createWorkerCache<T = unknown> (options: WorkerCacheOptions): Promise<Cache<T>> {
+  const cache = new WorkerCache<T>(options)
 
   try {
-    await provider.connect()
+    await cache.connect()
   } catch (cause) {
-    await provider.close().catch((error): void => process.emitWarning(error))
+    await cache.close().catch((error): void => process.emitWarning(error))
     throw cause
   }
 
-  return provider
+  return cache
+}
+
+export async function createWorkerServer<T = unknown> (options?: ServerOptions<T>): Promise<Server> {
+  return new WorkerServer<T>(options)
 }
