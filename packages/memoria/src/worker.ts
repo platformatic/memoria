@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { MessageChannel, MessagePort, postMessageToThread } from 'node:worker_threads'
 import { MemoryCache } from './cache.ts'
+import { validateSchema, validateValue } from './schema.ts'
 import {
   kPortClosingListener,
   kPortMessagingListener,
@@ -265,7 +266,7 @@ export class WorkerServer<T = unknown> implements Server {
 
 export class WorkerCache<T = unknown> implements Cache<T> {
   #id: string
-  #options: WorkerCacheOptions
+  #options: WorkerCacheOptions<T>
   #port: MessagePort
   #channel?: MessageChannel
   #status: LifecycleStatus
@@ -275,11 +276,13 @@ export class WorkerCache<T = unknown> implements Cache<T> {
   #closeError?: Error
   #events: EventEmitter
   #pending: Map<number, Pending>
+  #requests: Set<Promise<void>>
   #sequence: number
   #onMessage: (raw: unknown) => void
   #onClose: () => void
 
-  constructor (options: WorkerCacheOptions) {
+  constructor (options: WorkerCacheOptions<T>) {
+    validateSchema(options.schema)
     if ((options.threadId === undefined) === (options.messagePort === undefined)) {
       throw new MemoriaError('Exactly one of threadId or messagePort is required.', 'MEMORIA_INVALID_OPTIONS')
     }
@@ -299,6 +302,7 @@ export class WorkerCache<T = unknown> implements Cache<T> {
     this.#connected = false
     this.#events = new EventEmitter({ captureRejections: true })
     this.#pending = new Map()
+    this.#requests = new Set()
     this.#sequence = 0
     this.#onMessage = this.#handleMessage.bind(this)
     this.#onClose = this.#handleClose.bind(this)
@@ -390,21 +394,48 @@ export class WorkerCache<T = unknown> implements Cache<T> {
     const id = ++this.#sequence
     const pending: Pending = Promise.withResolvers<unknown>()
     this.#pending.set(id, pending)
+    // Disconnection can reject the response while asynchronous input validation is still running.
+    pending.promise.catch((): void => {})
+    const request = Promise.withResolvers<void>()
+    this.#requests.add(request.promise)
     this.#port.ref()
 
     try {
-      if (this.#options.requestTimeout !== undefined) {
-        pending.timer = setTimeout(
-          (): void => this.#settle(id, 'reject', new MemoriaError('The request timed out.', 'MEMORIA_TIMEOUT')),
-          this.#options.requestTimeout
-        )
+      if (operation.type === Protocol.SET && this.#options.schema) {
+        operation.value = await validateValue(this.#options.schema, operation.value)
       }
-      this.#send({ ...operation, id, source: this.id })
+      if (this.#pending.has(id)) {
+        if (this.#options.requestTimeout !== undefined) {
+          pending.timer = setTimeout(
+            (): void => this.#settle(id, 'reject', new MemoriaError('The request timed out.', 'MEMORIA_TIMEOUT')),
+            this.#options.requestTimeout
+          )
+        }
+        this.#send({ ...operation, id, source: this.id })
+      }
     } catch (cause) {
       this.#settle(id, 'reject', cause)
     }
 
-    return (await pending.promise) as Response<T, O>
+    try {
+      const response = await pending.promise
+      const result = response as Entry<T> | (string | Entry<T>)[] | undefined
+      if (this.#options.schema) {
+        if (Array.isArray(result)) {
+          for (const entry of result) {
+            if (typeof entry !== 'string') {
+              entry.value = await validateValue(this.#options.schema, entry.value)
+            }
+          }
+        } else if (result !== undefined) {
+          result.value = await validateValue(this.#options.schema, result.value)
+        }
+      }
+      return result as Response<T, O>
+    } finally {
+      this.#requests.delete(request.promise)
+      request.resolve()
+    }
   }
 
   onClose (listener: CloseListener): Unsubscribe {
@@ -487,7 +518,7 @@ export class WorkerCache<T = unknown> implements Cache<T> {
 
   async #closeResources (): Promise<void> {
     // Let accepted requests settle before closing a healthy connection.
-    await Promise.allSettled([...this.#pending.values()].map(pending => pending.promise))
+    await Promise.allSettled(this.#requests)
 
     this.#port.off('message', this.#onMessage)
     this.#port.off('close', this.#onClose)
@@ -593,7 +624,7 @@ export class WorkerCache<T = unknown> implements Cache<T> {
   }
 }
 
-export async function createWorkerCache<T = unknown> (options: WorkerCacheOptions): Promise<Cache<T>> {
+export async function createWorkerCache<T = unknown> (options: WorkerCacheOptions<T>): Promise<Cache<T>> {
   const cache = new WorkerCache<T>(options)
 
   try {

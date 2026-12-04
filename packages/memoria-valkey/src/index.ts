@@ -1,7 +1,6 @@
 import {
   MemoriaError,
   createMemoryCache,
-  createWorkerServer,
   type BaseListOptions,
   type Cache,
   type ChildrenIteratorOptions,
@@ -12,17 +11,21 @@ import {
   type IteratorOptions,
   type LifecycleStatus,
   type ListItem,
-  type Server,
   type SetOptions,
   type TagFilter,
   type TraversalContext,
   type Unsubscribe
 } from '@platformatic/memoria'
-import { validateEntryNames, validateName, validateTagFilter } from '@platformatic/memoria/validators'
+import {
+  validateEntryNames,
+  validateName,
+  validateSchema,
+  validateTagFilter,
+  validateValue
+} from '@platformatic/memoria/validators'
 import type { Cluster, Command, Redis } from 'iovalkey'
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { deserialize, serialize } from 'node:v8'
 import {
   childrenKey,
   decodeEvent,
@@ -36,22 +39,15 @@ import {
 } from './protocol.ts'
 import type {
   Client,
+  Deserializer,
   IndexListOptions,
   Indexes,
   Serializer,
   Subscription,
-  ValkeyCacheOptions,
-  ValkeyServerOptions
+  ValkeyCacheOptions
 } from './types.ts'
 
-export type {
-  NewValkeyServerOptions,
-  Serializer,
-  SharedValkeyServerOptions,
-  Tracking,
-  ValkeyCacheOptions,
-  ValkeyServerOptions
-} from './types.ts'
+export type { Deserializer, Serializer, Tracking, ValkeyCacheOptions } from './types.ts'
 
 const fields = ['id', 'parentIds', 'tags', 'createdAt', 'updatedAt', 'staleAt', 'expiresAt']
 
@@ -59,17 +55,20 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
   #id: string
   #status: LifecycleStatus
   #connected: boolean
-  #local: Cache<Entry<T>>
-  #localQueue: Promise<void>
+  #cache: Cache<Entry<T>>
+  #closeCache: boolean
+  #cacheWrites: Set<Promise<void>>
+  #cacheInvalidations: Set<Promise<void>>
   #events: EventEmitter
   #closePromise?: Promise<void>
   #closeError?: Error
   #requests: Set<Promise<void>>
   #options: ValkeyCacheOptions<T>
   #prefix: string
-  #serializer: Serializer<T>
-  #pendingLocalUpdates: Map<string, number>
-  #localUpdateSequence: number
+  #serializer?: Serializer<T>
+  #deserializer?: Deserializer<T>
+  #pendingCacheUpdates: Map<string, number>
+  #cacheUpdateSequence: number
   #client?: Client
   #connectPromise?: Promise<void>
   #subscriptions: Map<Redis, Subscription>
@@ -77,6 +76,7 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
   #fieldCommand?: typeof Command
 
   constructor (options: ValkeyCacheOptions<T>) {
+    validateSchema(options.schema)
     for (const key of ['ttl', 'staleTtl', 'maxEntries', 'expirationResolution'] as const) {
       const value = options[key]
       if (value !== undefined && (!Number.isSafeInteger(value) || value < 0)) {
@@ -84,6 +84,15 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
       }
     }
     validateName(options?.prefix, 'prefix')
+    if (options.cache !== undefined && options.cache.status !== 'ready') {
+      throw new MemoriaError('The internal cache is closed.', 'MEMORIA_CLOSED')
+    }
+    if (
+      (options.serializer !== undefined || options.deserializer !== undefined) &&
+      (typeof options.serializer !== 'function' || typeof options.deserializer !== 'function')
+    ) {
+      throw new MemoriaError('Provide both serializer and deserializer functions.', 'MEMORIA_INVALID_OPTIONS')
+    }
     if (options.tracking !== undefined && !['auto', 'native', 'pubsub'].includes(options.tracking)) {
       throw new MemoriaError('The tracking option must be auto, native, or pubsub.', 'MEMORIA_INVALID_OPTIONS')
     }
@@ -99,17 +108,23 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
     this.#id = randomUUID()
     this.#status = 'ready'
     this.#connected = false
-    this.#local = createMemoryCache<Entry<T>>({
-      maxEntries: options.maxEntries,
-      expirationResolution: options.expirationResolution
-    })
-    this.#localQueue = Promise.resolve()
+    this.#cache =
+      options.cache ??
+      createMemoryCache<Entry<T>>({
+        maxEntries: options.maxEntries,
+        expirationResolution: options.expirationResolution
+      })
+    this.#closeCache = options.cache === undefined || options.closeCache === true
+    this.#cacheWrites = new Set()
+    this.#cacheInvalidations = new Set()
     this.#events = new EventEmitter({ captureRejections: true })
     this.#requests = new Set()
     this.#prefix = `${options.prefix}:v2:`
-    this.#serializer = options.serializer ?? { serialize, deserialize }
-    this.#pendingLocalUpdates = new Map()
-    this.#localUpdateSequence = 0
+
+    this.#serializer = options.serializer
+    this.#deserializer = options.deserializer
+    this.#pendingCacheUpdates = new Map()
+    this.#cacheUpdateSequence = 0
     this.#subscriptions = new Map()
   }
 
@@ -193,7 +208,8 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
         throw new MemoriaError('The offset and limit must be non-negative safe integers.', 'MEMORIA_INVALID_OPTIONS')
       }
 
-      return (await this.#list({ ...options, offset, batchSize: limit })) as ListItem<T, O>[]
+      const entries = await this.#list({ ...options, offset, batchSize: limit })
+      return entries as ListItem<T, O>[]
     } finally {
       this.#requests.delete(promise)
       resolve()
@@ -211,7 +227,8 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
         throw new MemoriaError('The offset and limit must be non-negative safe integers.', 'MEMORIA_INVALID_OPTIONS')
       }
 
-      return (await this.#listByTags(tags, { ...options, offset, batchSize: limit })) as ListItem<T, O>[]
+      const entries = await this.#listByTags(tags, { ...options, offset, batchSize: limit })
+      return entries as ListItem<T, O>[]
     } finally {
       this.#requests.delete(promise)
       resolve()
@@ -229,11 +246,12 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
         throw new MemoriaError('The offset and limit must be non-negative safe integers.', 'MEMORIA_INVALID_OPTIONS')
       }
 
-      return (await this.#children(
+      const entries = await this.#children(
         key,
         { ...options, offset, batchSize: limit },
         this.#createTraversal(key, 'children', this.id)
-      )) as ListItem<T, O>[]
+      )
+      return entries as ListItem<T, O>[]
     } finally {
       this.#requests.delete(promise)
       resolve()
@@ -333,22 +351,31 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
       return Promise.resolve()
     }
 
-    this.#connectPromise ??= this.#createClient()
-      .then((): void => {
-        if (this.#status !== 'ready') {
-          throw new MemoriaError('The cache is closed.', 'MEMORIA_CLOSED')
-        }
-
-        this.#connected = true
-      })
-      .catch((cause): never => {
-        this.#connectPromise = undefined
-        throw cause instanceof MemoriaError
-          ? cause
-          : new MemoriaError('The Valkey cache could not be initialized.', 'MEMORIA_STORAGE_ERROR', cause)
-      })
+    this.#connectPromise ??= this.#connect().catch((cause): never => {
+      this.#connectPromise = undefined
+      throw cause instanceof MemoriaError
+        ? cause
+        : new MemoriaError('The Valkey cache could not be initialized.', 'MEMORIA_STORAGE_ERROR', cause)
+    })
 
     return this.#connectPromise
+  }
+
+  async #connect (): Promise<void> {
+    if (this.#serializer === undefined) {
+      // Load Watt's default codec only when the application has not supplied its own.
+      const { Packr } = await import('msgpackr')
+      const codec = new Packr({ moreTypes: true })
+      this.#serializer = value => codec.pack(value)
+      this.#deserializer = bytes => codec.unpack(bytes)
+    }
+
+    await this.#createClient()
+    if (this.#status !== 'ready') {
+      throw new MemoriaError('The cache is closed.', 'MEMORIA_CLOSED')
+    }
+
+    this.#connected = true
   }
 
   async #read (id: string, withValue = false): Promise<Entry<T> | undefined> {
@@ -356,32 +383,44 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
     validateName(id, 'id')
 
     try {
-      const local = await this.#localOperation(
-        async (): Promise<Entry<T> | undefined> => (await this.#local.get(id, { allowStale: true }))?.value
-      )
-      if (local && !this.#isExpired(local, Date.now())) {
-        return local
+      // Bypass internal copies while writes or invalidations can change their contents.
+      const cacheSequence = this.#cacheUpdateSequence
+      const cached =
+        this.#cacheWrites.size === 0 && this.#cacheInvalidations.size === 0
+          ? await this.#cache.get(`${this.#id}:${id}`, { allowStale: true })
+          : undefined
+      const entry =
+        cacheSequence === this.#cacheUpdateSequence &&
+        this.#cacheWrites.size === 0 &&
+        this.#cacheInvalidations.size === 0
+          ? cached?.value
+          : undefined
+      if (entry && !this.#isExpired(entry, Date.now())) {
+        if (withValue && this.#options.schema) {
+          return { ...entry, value: await validateValue(this.#options.schema, entry.value) }
+        }
+        return entry
       }
-      if (local) {
-        await this.#invalidateLocal(id)
+      if (entry) {
+        await this.#invalidateCache(id)
       }
       if (!withValue) {
         return await this.#readEntry(id)
       }
 
       // An invalidation can arrive before a read finishes and must prevent a stale fill.
-      const sequence = ++this.#localUpdateSequence
-      this.#pendingLocalUpdates.set(id, sequence)
+      const sequence = ++this.#cacheUpdateSequence
+      this.#pendingCacheUpdates.set(id, sequence)
 
       try {
         const entry = await this.#readEntry(id, true)
-        if (entry && this.#pendingLocalUpdates.get(id) === sequence) {
+        if (entry && this.#pendingCacheUpdates.get(id) === sequence) {
           await this.#remember(entry, sequence)
         }
         return entry
       } finally {
-        if (this.#pendingLocalUpdates.get(id) === sequence) {
-          this.#pendingLocalUpdates.delete(id)
+        if (this.#pendingCacheUpdates.get(id) === sequence) {
+          this.#pendingCacheUpdates.delete(id)
         }
       }
     } catch (cause) {
@@ -412,7 +451,12 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
       )
     }
 
-    // Replacement invalidates descendants, including those absent from the local cache.
+    // Reject invalid values before replacement can invalidate descendants or change storage.
+    if (this.#options.schema) {
+      value = await validateValue(this.#options.schema, value)
+    }
+
+    // Replacement invalidates descendants, including those absent from the internal cache.
     const previous = await this.#read(id)
     if (previous) {
       await this.#delete(id, this.#createTraversal(id, 'replace', source))
@@ -526,7 +570,8 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
           }
         }
       }
-      result.push(...(await this.#page(ids, { ...options, offset: 0, batchSize: undefined })))
+      const entries = await this.#page(ids, { ...options, offset: 0, batchSize: undefined })
+      result.push(...entries)
       level = options.recursive ? ids : []
     }
     return result.slice(start, end)
@@ -549,7 +594,7 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
       const key = this.#entryKey(entry.id)
       let bytes: Buffer
       try {
-        bytes = this.#serializer.serialize(entry.value)
+        bytes = this.#serializer!(entry.value)
       } catch (cause) {
         throw new MemoriaError('The cache entry value could not be serialized.', 'MEMORIA_SERIALIZATION_FAILED', cause)
       }
@@ -583,19 +628,19 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
       }
 
       // Drop the previous copy before sending the write, never after a newer operation has filled it.
-      await this.#invalidateLocal(entry.id)
-      const sequence = ++this.#localUpdateSequence
-      this.#pendingLocalUpdates.set(entry.id, sequence)
+      await this.#invalidateCache(entry.id)
+      const sequence = ++this.#cacheUpdateSequence
+      this.#pendingCacheUpdates.set(entry.id, sequence)
 
       try {
         // Index keys can belong to different cluster slots. Route each field update independently.
         await Promise.all([this.#execPipeline(updates), ...this.#writeIndexes(client, entry, entry.expiresAt)])
-        if (this.#pendingLocalUpdates.get(entry.id) === sequence) {
+        if (this.#pendingCacheUpdates.get(entry.id) === sequence) {
           await this.#remember(entry, sequence)
         }
       } finally {
-        if (this.#pendingLocalUpdates.get(entry.id) === sequence) {
-          this.#pendingLocalUpdates.delete(entry.id)
+        if (this.#pendingCacheUpdates.get(entry.id) === sequence) {
+          this.#pendingCacheUpdates.delete(entry.id)
         }
       }
     } catch (cause) {
@@ -687,10 +732,11 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
 
     try {
       validateName(id, 'id')
-      return (await this.#listIndexes([[childrenKey(this.#prefix, id)]], {
+      const children = await this.#listIndexes([[childrenKey(this.#prefix, id)]], {
         offset: 0,
         limit: Number.MAX_SAFE_INTEGER
-      })) as string[]
+      })
+      return children as string[]
     } catch (cause) {
       throw this.#commandError(cause)
     }
@@ -767,7 +813,8 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
       const primaries = client instanceof driver.Cluster ? client.nodes('master') : [client]
       await Promise.all(
         primaries.map(async (node): Promise<void> => {
-          const [command] = (await node.call('COMMAND', 'INFO', 'HSETEX')) as unknown[]
+          const commands = await node.call('COMMAND', 'INFO', 'HSETEX')
+          const [command] = commands as unknown[]
           if (!command) {
             throw new MemoriaError('HSETEX requires Valkey 9+ or Redis 8+.', 'MEMORIA_STORAGE_ERROR')
           }
@@ -811,7 +858,7 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
     const connections: Client[] = [...this.#subscriptions.values()].map((subscription): Redis => subscription.client)
     this.#subscriptions.clear()
     this.#nativeTracking = undefined
-    this.#receive({ type: 'invalidate', id: null })
+    this.#invalidateCache(null).catch((error): void => process.emitWarning(error))
     if (client) {
       connections.push(client)
     }
@@ -843,8 +890,10 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
     try {
       this.#disconnect()
     } finally {
-      await this.#localQueue
-      await this.#local.close()
+      await Promise.allSettled(this.#cacheInvalidations)
+      if (this.#closeCache) {
+        await this.#cache.close()
+      }
       this.#connected = false
     }
   }
@@ -968,8 +1017,17 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
     if (tracking !== 'pubsub') {
       try {
         // Redirect tracking notifications to the subscriber's own RESP2 connection.
-        const id = (await client.call('CLIENT', 'ID')) as number
-        await client.call('CLIENT', 'TRACKING', 'ON', 'BCAST', 'PREFIX', entryPrefix(this.#prefix), 'REDIRECT', id)
+        const id = await client.call('CLIENT', 'ID')
+        await client.call(
+          'CLIENT',
+          'TRACKING',
+          'ON',
+          'BCAST',
+          'PREFIX',
+          entryPrefix(this.#prefix),
+          'REDIRECT',
+          id as number
+        )
         try {
           await client.subscribe('__redis__:invalidate')
         } catch (cause) {
@@ -1005,57 +1063,67 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
   }
 
   #receive (event: ValkeyEvent): void {
-    this.#invalidateLocal(event.id).catch((error): void => process.emitWarning(error))
-  }
-
-  #invalidateLocal (id: string | null): Promise<void> {
-    if (id === null) {
-      this.#pendingLocalUpdates.clear()
-    } else {
-      this.#pendingLocalUpdates.delete(id)
+    if (this.#status !== 'ready') {
+      return
     }
-    return this.#localOperation(async (): Promise<void> => {
+
+    this.#invalidateCache(event.id).catch((error): void => process.emitWarning(error))
+  }
+
+  async #invalidateCache (id: string | null): Promise<void> {
+    ++this.#cacheUpdateSequence
+    if (id === null) {
+      this.#pendingCacheUpdates.clear()
+    } else {
+      this.#pendingCacheUpdates.delete(id)
+    }
+    const invalidation = Promise.withResolvers<void>()
+    this.#cacheInvalidations.add(invalidation.promise)
+    try {
+      // Finish existing fills before deleting; new fills skip the cache during invalidation.
+      await Promise.allSettled(this.#cacheWrites)
       if (id === null) {
-        await this.#local.close()
-        this.#local = createMemoryCache<Entry<T>>({
-          maxEntries: this.#options.maxEntries,
-          expirationResolution: this.#options.expirationResolution
-        })
-      } else {
-        await this.#local.delete(id)
-      }
-    })
-  }
-
-  #remember (entry: Entry<T>, sequence: number): Promise<void> {
-    return this.#localOperation(async (): Promise<void> => {
-      if (this.#pendingLocalUpdates.get(entry.id) !== sequence) {
-        return
-      }
-      const ttl = entry.expiresAt === null ? 0 : entry.expiresAt - Date.now()
-      if (entry.expiresAt !== null && ttl <= 0) {
-        return
-      }
-
-      // Cache the complete remote entry as a value, without recreating its dependency graph locally.
-      try {
-        await this.#local.set(entry.id, entry, { ttl, staleTtl: 0 })
-      } catch (cause) {
-        if (!(cause instanceof MemoriaError) || cause.code !== 'MEMORIA_FULL') {
-          throw cause
+        // Discard only this instance's copies without replacing or closing a borrowed cache.
+        const ids = await this.#cache.list()
+        for (const cacheId of ids) {
+          if (cacheId.startsWith(`${this.#id}:`)) {
+            await this.#cache.delete(cacheId)
+          }
         }
+      } else {
+        await this.#cache.delete(`${this.#id}:${id}`)
       }
-    })
+    } finally {
+      this.#cacheInvalidations.delete(invalidation.promise)
+      invalidation.resolve()
+    }
   }
 
-  #localOperation<R> (operation: () => Promise<R>): Promise<R> {
-    const result = this.#localQueue.then(operation)
-    // Keep ordering after a failed operation; its caller still receives the original rejection.
-    this.#localQueue = result.then(
-      (): void => {},
-      (): void => {}
-    )
-    return result
+  async #remember (entry: Entry<T>, sequence: number): Promise<void> {
+    if (this.#pendingCacheUpdates.get(entry.id) !== sequence || this.#cacheInvalidations.size > 0) {
+      return
+    }
+    const ttl = entry.expiresAt === null ? 0 : entry.expiresAt - Date.now()
+    if (entry.expiresAt !== null && ttl <= 0) {
+      return
+    }
+
+    const write = Promise.withResolvers<void>()
+    this.#cacheWrites.add(write.promise)
+    try {
+      // Store complete remote entries without recreating their dependency graph internally.
+      await this.#cache.set(`${this.#id}:${entry.id}`, entry, { ttl, staleTtl: 0 })
+      if (this.#pendingCacheUpdates.get(entry.id) !== sequence) {
+        await this.#cache.delete(`${this.#id}:${entry.id}`)
+      }
+    } catch (cause) {
+      if (!(cause instanceof MemoriaError) || cause.code !== 'MEMORIA_FULL') {
+        throw cause
+      }
+    } finally {
+      this.#cacheWrites.delete(write.promise)
+      write.resolve()
+    }
   }
 
   #assertReady (): void {
@@ -1145,7 +1213,7 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
     let value: T | undefined
     if (withValue) {
       try {
-        value = this.#serializer.deserialize(bytes!)
+        value = this.#deserializer!(bytes!)
       } catch (cause) {
         throw new MemoriaError(
           'The cache entry value could not be deserialized.',
@@ -1153,6 +1221,9 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
           cause
         )
       }
+    }
+    if (withValue && this.#options.schema) {
+      value = await validateValue(this.#options.schema, value as T)
     }
     return {
       id,
@@ -1256,28 +1327,6 @@ export async function createValkeyCache<T = unknown> (options: ValkeyCacheOption
     return cache
   } catch (cause) {
     await cache.close().catch((error): void => process.emitWarning(error))
-    throw cause
-  }
-}
-
-export async function createValkeyServer<T = unknown> (options: ValkeyServerOptions<T>): Promise<Server> {
-  if (options.cache !== undefined) {
-    return createWorkerServer(options)
-  }
-
-  const cache = await createValkeyCache<T>(options)
-  try {
-    return await createWorkerServer({ cache, name: options.name, closeCache: true })
-  } catch (cause) {
-    try {
-      await cache.close()
-    } catch (error) {
-      throw new MemoriaError(
-        'The Valkey server could not be created and its cache could not be closed.',
-        'MEMORIA_INITIALIZATION_FAILED',
-        new AggregateError([cause, error])
-      )
-    }
     throw cause
   }
 }

@@ -14,7 +14,7 @@ The core [expiration bound](../../docs/design.md#the-expiration-bound) makes thi
 
 - Index fields expire with the entries they reference.
 - Reads check stored deadlines, independently of physical cleanup timing.
-- The internal memory cache can clean up local copies without touching shared data.
+- The internal cache can clean up its copies without touching authoritative Valkey data.
 
 ## Requirements and connections
 
@@ -80,7 +80,7 @@ Every write touches `entries`; a heavily used tag is also a single large key. Sp
 
 The cache first checks its internal memory cache. On a miss, it reads entry hash metadata and requests the value only when needed. Metadata-only traversal does not deserialize values.
 
-A remote entry is cached locally as the value of an independent in-memory entry. Its original metadata remains intact; its parent and tag indexes are not recreated locally.
+A remote entry is cached internally as the value of an independent entry. The internal cache defaults to memory but can be any `Cache<Entry<T>>`. The remote entry's original metadata remains intact; its parent and tag indexes are not recreated internally.
 
 ### Writing
 
@@ -102,7 +102,7 @@ Traverse backend children indexes, including those of virtual parents. For each 
 1. Read the entry's parent and tag metadata.
 2. Remove its references from `entries`, tag hashes, and parent children hashes.
 3. Delete its entry and children-index keys.
-4. Invalidate the local copy and publish the deletion event.
+4. Invalidate the internal copy and publish the deletion event.
 
 The replacement target does not publish `delete`; its later write publishes `update`. A visited set terminates cycles and repeated paths.
 
@@ -112,7 +112,7 @@ Deleting entry keys last retains metadata for cleanup if index removal fails fir
 
 Update the entry's stored expiration and whole-key TTL, and update the expiration of each index field referencing it. A persistent deadline removes those expirations.
 
-Lowering traverses descendants that would otherwise outlive the new bound. Raising is capped by parents and leaves descendants unchanged. Invalidate the local copy and publish `updateValidity`.
+Lowering traverses descendants that would otherwise outlive the new bound. Raising is capped by parents and leaves descendants unchanged. Invalidate the internal copy and publish `updateValidity`.
 
 Reading metadata and applying changes are separate commands. A concurrent cache's change can be overwritten.
 
@@ -128,9 +128,9 @@ Recursive child listings order each level independently and track visited IDs. E
 
 The `expired` option cannot recover entries already removed by Valkey. Listing is not a snapshot of concurrent changes.
 
-## Local invalidation
+## Internal cache invalidation
 
-Two mechanisms update local copies:
+Two mechanisms update internal copies:
 
 | Change source                     | Classic publication | Native tracking |
 | --------------------------------- | ------------------- | --------------- |
@@ -138,9 +138,9 @@ Two mechanisms update local copies:
 | Expiration and eviction           | No.                 | Yes.            |
 | Other programs writing entry keys | No.                 | Yes.            |
 
-Internal publication carries the change type, entry ID, source, and publishing cache ID. The source is the `ValkeyCache` instance ID, including for operations forwarded by a worker server. The separate sender field identifies self-publications to ignore. Peer messages invalidate local copies without repeating traversal or publication.
+Internal publication carries the change type, entry ID, source, and publishing cache ID. The source is the `ValkeyCache` instance ID, including for operations forwarded by a worker server. The separate sender field identifies self-publications to ignore. Peer messages invalidate internal copies without repeating traversal or publication.
 
-Native tracking broadcasts changes under the exact entry prefix. Its notifications contain keys, not cache semantics: the receiver extracts IDs and discards local copies.
+Native tracking broadcasts changes under the exact entry prefix. Its notifications contain keys, not cache semantics: the receiver extracts IDs and discards internal copies.
 
 RESP2 tracking redirects to the subscriber's connection ID. Setup enables `CLIENT TRACKING ON BCAST PREFIX … REDIRECT <id>` before subscribing to `__redis__:invalidate`. Reconnection obtains a new ID and restores subscriptions.
 
@@ -148,19 +148,23 @@ Automatic fallback accepts only recognized ACL denials or unsupported `CLIENT`, 
 
 Classic cluster messages can reach every primary, so only one active subscriber processes them. Native notifications remain node-local and are handled on every primary. Mixed native-tracking support across primaries is rejected.
 
-Subscription loss and recovery invalidate the complete local cache, since classic events may have been missed. Publication is not durable or exactly-once. Without tracking, external writes and eviction can leave a local copy usable until its own expiration.
+Subscription loss and recovery invalidate all copies belonging to the instance in the internal cache, since classic events may have been missed. Publication is not durable or exactly-once. Without tracking, external writes and eviction can leave an internal copy usable until its own expiration.
 
-Local operations are queued. Each remote read or write uses a sequence token so an invalidation can cancel its pending fill. A full reset replaces the internal cache after queued local work completes. A full local cache skips the fill instead of rejecting an already successful backend operation.
+Internal cache operations run without a queue. Each remote read or write uses a sequence token so an invalidation can cancel its pending fill. Reads bypass internal copies while writes or invalidations are in progress and discard internal cache results if the sequence changes during a read. Invalidations wait for existing fills before deleting; new fills skip internal storage until invalidation finishes. A superseded fill removes its copy before completing.
+
+Internal cache IDs are namespaced by the Valkey cache instance ID. A full reset lists internal cache IDs and deletes only this instance's copies, without closing or replacing the cache. A full internal cache skips the fill instead of rejecting an already successful backend operation.
 
 ## Failure and ownership
 
-Cache factories wait for command and subscription readiness. A setup failure closes acquired connections and the internal cache before rejecting.
+The optional value schema is checked before replacement writes have side effects. Remote values are validated after decoding, outside the serializer error boundary; internal cache hits are validated before returning their values. Value-bearing index listings share the remote read path, so iterator pages enforce the same schema. Schema validation reports `MEMORIA_VALIDATION_FAILED` rather than a storage or serialization error. ID-only and metadata-only operations do not validate values.
 
-Shutdown rejects new operations, drains accepted work and queued local operations, disconnects backend connections, and closes the local cache. Application close listeners run afterward.
+Cache factories wait for command and subscription readiness. A setup failure closes acquired connections and any owned internal cache before rejecting.
 
-`createValkeyServer` owns the cache it creates and closes it with the server, including cleanup after server-start failure. A cache passed to that factory is borrowed.
+Shutdown rejects new operations, drains accepted work, disconnects backend connections, and waits for pending internal cache invalidations to remove internal copies. It closes the internal cache only when owned. Application close listeners run afterward.
 
-If both startup and cleanup fail, the factory preserves both errors in an `AggregateError` cause on a `MEMORIA_INITIALIZATION_FAILED` error. A successful cleanup leaves the original startup error unchanged.
+`createValkeyCache` accepts a generic `Cache<Entry<T>>` as its internal cache. Like `createWorkerServer`, it always owns an implicitly created cache and borrows a supplied cache unless `closeCache: true`. Worker hosting is explicitly composed through `createWorkerServer({ cache, name, closeCache })`.
+
+Values use MessagePack through `msgpackr` with `new Packr({ moreTypes: true })` by default, matching Watt. `connect()` imports the package lazily unless both custom `serializer` and `deserializer` functions are supplied. The key layout is unchanged, but V8-serialized values are incompatible; deployments switching codecs must use a fresh namespace or explicitly retain their previous codec.
 
 Backend command failures retain their underlying cause. Multi-command operations are not rolled back; references either expire or can be removed as orphans during listing. Persistent leftovers may require explicit repair.
 

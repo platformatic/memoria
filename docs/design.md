@@ -13,7 +13,7 @@ The interfaces in [`types.ts`](../packages/memoria/src/types.ts) define two cont
 | `Cache<T>` | Reads, writes, paginated lists, iterators, identity, lifecycle, and close notifications. |
 | `Server`   | Identity, lifecycle status, and shutdown of a running server.                            |
 
-`MemoryCache` implements `Cache` with local entries and indexes. `WorkerCache` implements the same interface over a message port. `ValkeyCache` implements it using Valkey and an internal memory cache. They are independent implementations, with no mandatory wrapper or separate provider layer.
+`MemoryCache` implements `Cache` with local entries and indexes. `WorkerCache` implements the same interface over a message port. `ValkeyCache` implements it using Valkey and a generic internal cache, defaulting to memory. They are independent implementations, with no mandatory wrapper or separate provider layer.
 
 `WorkerServer` implements `Server`. It holds a `Cache<T>`, creating a `MemoryCache` by default, and calls its public methods directly. Message decoding and operation selection belong to the transport. Cache semantics, validation, and pagination belong to the cache.
 
@@ -23,12 +23,14 @@ Applications and decorators depend on the interfaces and factories. JavaScript-p
 
 ## Ready instances and ownership
 
-| Factory                                                                    | Result                             |
-| -------------------------------------------------------------------------- | ---------------------------------- |
-| `createCache(options?)` / `createMemoryCache(options?)`                    | A ready `Cache<T>`, synchronously. |
-| `await createWorkerCache(options)`                                         | A connected `Cache<T>`.            |
-| `await createValkeyCache(options)`                                         | A connected `Cache<T>`.            |
-| `await createWorkerServer(options?)` / `await createValkeyServer(options)` | A running `Server`.                |
+Cache options accept an optional Standard Schema v1 validator for values. Validation runs before writes can replace entries or invalidate descendants, and before returning values from reads, listings, or iterator pages. Metadata-only operations do not interpret values. Worker clients validate their own inputs and responses; hosted caches enforce their own schemas independently. Asynchronous validation is part of the accepted request lifetime and is drained during shutdown.
+
+| Factory                                                 | Result                                                                     |
+| ------------------------------------------------------- | -------------------------------------------------------------------------- |
+| `createCache(options?)` / `createMemoryCache(options?)` | A ready `Cache<T>`, synchronously.                                         |
+| `await createWorkerCache(options)`                      | A connected `Cache<T>`.                                                    |
+| `await createValkeyCache(options)`                      | A connected `Cache<T>`.                                                    |
+| `await createWorkerServer(options?)`                    | A running `Server` hosting the supplied cache or an implicit memory cache. |
 
 Connection-bearing factories wait for readiness and release acquired resources on setup failure. Direct constructors are lower-level APIs and may require `connect()`.
 
@@ -47,7 +49,7 @@ await server.close()
 await cache.close()
 ```
 
-A worker client's closure affects its own connection only. A Valkey cache owns its command connections, subscriptions, and local cache.
+A worker client's closure affects its own connection only. A Valkey cache owns its command connections and subscriptions. It closes the internal cache only when it owns it.
 
 ## Entries, parents, and tags
 

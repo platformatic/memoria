@@ -1,6 +1,6 @@
 import { Cluster, Redis, type RedisOptions } from 'iovalkey'
 import type { TestContext } from 'node:test'
-import { serialize } from 'node:v8'
+import { Packr } from 'msgpackr'
 import type { Entry } from '@platformatic/memoria'
 
 export interface MockDriver {
@@ -14,6 +14,7 @@ export interface MockDriver {
 
 // Mock the driver boundary, not the cache's private implementation.
 export function mockDriver (t: TestContext, primaries = 1): MockDriver {
+  const codec = new Packr({ moreTypes: true })
   const state: MockDriver = { clients: [], clusters: [], subscribers: [], nodes: [], entries: new Map(), reads: [] }
   for (let i = 0; i < primaries; i++) {
     state.nodes.push(new Redis({ lazyConnect: true }))
@@ -52,7 +53,7 @@ export function mockDriver (t: TestContext, primaries = 1): MockDriver {
     const entry = state.entries.get(key)
     return fields.map(field => {
       if (!entry) return null
-      if (field === 'value') return serialize(entry.value)
+      if (field === 'value') return codec.pack(entry.value)
       if (field === 'parentIds' || field === 'tags') return Buffer.from(JSON.stringify(entry[field]))
       const value = entry[field as keyof Entry]
       return value === null ? null : Buffer.from(String(value))

@@ -1,6 +1,7 @@
 # Repository Instructions
 
 - Use named TypeScript `protected` methods for subclass hooks and `protected override` when overriding them. Keep symbols for internal keys and cross-class protocols, not for protected methods.
+- Assign awaited results to a variable before accessing their properties, calling methods, or spreading them. Avoid parenthesized `await` expressions in all files.
 
 ## Errors
 

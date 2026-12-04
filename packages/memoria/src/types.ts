@@ -1,4 +1,5 @@
 import type { MessagePort, Transferable } from 'node:worker_threads'
+import type { StandardSchemaV1 } from '@standard-schema/spec'
 import type { Protocol } from './shared.ts'
 
 export type Unsubscribe = () => void
@@ -191,14 +192,18 @@ export interface Server {
   close (): Promise<void>
 }
 
-export interface MemoryCacheOptions {
+export interface CacheOptions<T = unknown> {
+  schema?: StandardSchemaV1<NoInfer<T>, T>
+}
+
+export interface MemoryCacheOptions<T = unknown> extends CacheOptions<T> {
   ttl?: number
   staleTtl?: number
   maxEntries?: number
   expirationResolution?: number
 }
 
-export interface WorkerCacheOptions {
+export interface WorkerCacheOptions<T = unknown> extends CacheOptions<T> {
   threadId?: number
   messagePort?: MessagePort
   name?: string

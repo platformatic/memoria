@@ -6,12 +6,26 @@ Memoria is ESM with TypeScript declarations. `Cache<T>` is the common interface 
 
 | Factory                                                      | Result     | Implementation                                               |
 | ------------------------------------------------------------ | ---------- | ------------------------------------------------------------ |
-| `createCache<T>(options?: MemoryCacheOptions)`               | `Cache<T>` | Ready in-memory cache.                                       |
-| `createMemoryCache<T>(options?: MemoryCacheOptions)`         | `Cache<T>` | Same as `createCache`.                                       |
-| `await createWorkerCache<T>(options: WorkerCacheOptions)`    | `Cache<T>` | Connected worker client.                                     |
+| `createCache<T>(options?: MemoryCacheOptions<T>)`            | `Cache<T>` | Ready in-memory cache.                                       |
+| `createMemoryCache<T>(options?: MemoryCacheOptions<T>)`      | `Cache<T>` | Same as `createCache`.                                       |
+| `await createWorkerCache<T>(options: WorkerCacheOptions<T>)` | `Cache<T>` | Connected worker client.                                     |
 | `await createValkeyCache<T>(options: ValkeyCacheOptions<T>)` | `Cache<T>` | Connected Valkey cache, from `@platformatic/memoria-valkey`. |
 
 Factories return usable instances. No wrapper or separate initialization call is required. The exported `WorkerCache` and `ValkeyCache` constructors are lower-level APIs: call `connect()` before using those instances.
+
+### Optional schemas
+
+All cache options extend `CacheOptions<T>`, whose optional `schema` implements `StandardSchemaV1<NoInfer<T>, T>` from `@standard-schema/spec`. The schema's output determines the inferred cache value type; its input must be compatible with that same type. A generic type argument alone does not enable runtime validation.
+
+Every `set()` validates the value before replacing entries or invalidating descendants. Every returned entry value is validated, including memory and internal-cache hits, worker responses, value-bearing list methods, and iterator pages. ID-only operations and metadata changes do not validate values. The implicit internal cache of a Valkey cache stores `Entry<T>` values and does not inherit the outer value schema.
+
+Both synchronous and asynchronous validators are supported. Successful validation uses the returned `value`. Use matching input/output types and idempotent, side-effect-free transformations: reads and composed caches can validate a value multiple times. Worker schemas stay in their own thread; configure the hosted cache to enforce validation for every client.
+
+Shutdown waits for accepted asynchronous validations. Worker request timeouts cover the transport exchange, not time spent in the validator.
+
+Invalid schemas reject construction with `MEMORIA_INVALID_OPTIONS`. Invalid values and validator exceptions reject with `MEMORIA_VALIDATION_FAILED`; `cause` retains Standard Schema issues or the original exception. A validation failure does not roll back earlier operations in a multi-operation workflow.
+
+See the [README schema examples](../README.md#validate-cached-values) for Zod, Valibot, type inference with `z.infer`, and schema generation from existing TypeScript models.
 
 ### Entries and names
 
@@ -32,7 +46,7 @@ Timestamps are Unix milliseconds. `createdAt` survives a rewrite; `updatedAt` re
 
 Names must be well-formed Unicode without `{`, `}`, or `::`. IDs and parent IDs must be non-empty. Empty tags and single colons are valid.
 
-In-memory values are passed by reference. Metadata arrays are copied on reads. Values sent between threads must support structured clone.
+Use ordinary JavaScript objects, arrays, and primitive values in both memory and Valkey so values remain portable between backends. Custom prototypes and methods are not preserved by serialization. Getters can become ordinary properties containing their evaluated values; functions are not supported. In-memory values are passed by reference, but applications should not depend on custom behavior being retained. Metadata arrays are copied on reads. Values sent between threads must support structured clone; Valkey values must support the configured serializer (MessagePack by default).
 
 ### Reading and changing entries
 
@@ -150,18 +164,19 @@ See [`@platformatic/memoria-valkey`](../packages/memoria-valkey/README.md) for c
 
 Check `error.code`; do not rely on `instanceof` across workers. `MemoriaError(message, code, cause?)` retains underlying failures. Worker replies carry error codes explicitly.
 
-| Code                            | Meaning                                                                                     |
-| ------------------------------- | ------------------------------------------------------------------------------------------- |
-| `MEMORIA_INVALID_OPTIONS`       | Invalid names, durations, pagination, or option combinations.                               |
-| `MEMORIA_NOT_CONNECTED`         | A connection-bearing class was used before `connect()` completed. Prefer its async factory. |
-| `MEMORIA_CLOSED`                | Operation during or after closure.                                                          |
-| `MEMORIA_INITIALIZATION_FAILED` | Server startup failed.                                                                      |
-| `MEMORIA_CONNECT_FAILED`        | Connection or readiness failed.                                                             |
-| `MEMORIA_DISCONNECTED`          | The connection was lost.                                                                    |
-| `MEMORIA_TIMEOUT`               | No reply before the request deadline; remote work is not rolled back.                       |
-| `MEMORIA_UNKNOWN_MESSAGE`       | Unsupported wire operation.                                                                 |
-| `MEMORIA_SERIALIZATION_FAILED`  | A message or value could not be cloned or decoded.                                          |
-| `MEMORIA_FULL`                  | In-memory capacity exhausted.                                                               |
-| `MEMORIA_CLOSE_FAILED`          | Resource cleanup failed; inspect `cause`.                                                   |
+| Code                            | Meaning                                                                                        |
+| ------------------------------- | ---------------------------------------------------------------------------------------------- |
+| `MEMORIA_INVALID_OPTIONS`       | Invalid names, durations, pagination, or option combinations.                                  |
+| `MEMORIA_NOT_CONNECTED`         | A connection-bearing class was used before `connect()` completed. Prefer its async factory.    |
+| `MEMORIA_CLOSED`                | Operation during or after closure.                                                             |
+| `MEMORIA_INITIALIZATION_FAILED` | Server startup failed.                                                                         |
+| `MEMORIA_CONNECT_FAILED`        | Connection or readiness failed.                                                                |
+| `MEMORIA_DISCONNECTED`          | The connection was lost.                                                                       |
+| `MEMORIA_TIMEOUT`               | No reply before the request deadline; remote work is not rolled back.                          |
+| `MEMORIA_UNKNOWN_MESSAGE`       | Unsupported wire operation.                                                                    |
+| `MEMORIA_SERIALIZATION_FAILED`  | A message or value could not be cloned or decoded.                                             |
+| `MEMORIA_VALIDATION_FAILED`     | A value did not match the configured schema, or validation threw. Inspect `cause` for details. |
+| `MEMORIA_FULL`                  | In-memory capacity exhausted.                                                                  |
+| `MEMORIA_CLOSE_FAILED`          | Resource cleanup failed; inspect `cause`.                                                      |
 
 Backend-specific errors are documented by the Valkey package. Its server factory retains simultaneous startup and cleanup failures in an `AggregateError` cause.

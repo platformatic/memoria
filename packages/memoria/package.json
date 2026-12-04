@@ -27,6 +27,10 @@
     "test:coverage": "c8 -c ../../test/config/c8-config.json node --test --test-reporter=cleaner-spec-reporter \"test/**/*.test.ts\""
   },
   "dependencies": {
+    "@standard-schema/spec": "^1.1.0",
     "mnemonist": "^0.40.8"
+  },
+  "devDependencies": {
+    "zod": "^4.6.7"
   }
 }

@@ -36,6 +36,104 @@ Examples use JavaScript ES modules. TypeScript declarations are included.
 
 `MemoryCache`, `WorkerCache`, and `ValkeyCache` implement the same `Cache<T>` interface. `createCache()` and `createMemoryCache()` create an in-memory cache. Each implementation is used directly, with no additional wrapper.
 
+Use ordinary JavaScript objects, arrays, and primitive values. Do not rely on custom prototypes, methods, or getters surviving serialization. Getters can be evaluated into ordinary properties; functions are not supported. This portability contract applies to both memory and Valkey, although memory alone stores values by reference. Worker values must support structured clone; Valkey values must support the configured serializer, which defaults to MessagePack.
+
+## Validate cached values
+
+Pass an optional `schema` implementing [Standard Schema v1](https://standardschema.dev/). TypeScript checks the schema contract and infers the cache's value type. Without a schema, Memoria does not perform runtime value validation.
+
+### Define the schema first
+
+For example, with Zod:
+
+```sh
+pnpm add zod
+```
+
+```ts
+import { z } from 'zod'
+import { createCache } from '@platformatic/memoria'
+
+const userSchema = z.object({
+  name: z.string(),
+  age: z.number().int().nonnegative()
+})
+
+type User = z.infer<typeof userSchema>
+const cache = createCache({ schema: userSchema })
+// Equivalent value type: Cache<User>.
+
+await cache.set('user:1', { name: 'Ada', age: 36 })
+const entry = await cache.get('user:1')
+console.log(entry?.value.name)
+
+await cache.close()
+```
+
+`z.infer` derives a TypeScript type from the schema: there is no separate interface to keep in sync. You can also pass `schema` to `new MemoryCache<User>()`, `createMemoryCache()`, `createWorkerCache()`, and `createValkeyCache()`.
+
+Valibot works through the same option:
+
+```ts
+import * as v from 'valibot'
+import { createCache } from '@platformatic/memoria'
+
+const userSchema = v.object({ name: v.string(), age: v.number() })
+type User = v.InferOutput<typeof userSchema>
+const cache = createCache({ schema: userSchema })
+await cache.close()
+```
+
+| Library                                                              | Standard Schema integration                                                         | Type from schema                   |
+| -------------------------------------------------------------------- | ----------------------------------------------------------------------------------- | ---------------------------------- |
+| [Zod](https://zod.dev/)                                              | Direct, with a compatible release such as Zod 4.                                    | `z.infer<typeof schema>`           |
+| [Valibot](https://valibot.dev/)                                      | Direct, with a compatible release such as Valibot 1.                                | `v.InferOutput<typeof schema>`     |
+| [ArkType](https://arktype.io/)                                       | Direct, with a compatible release such as ArkType 2.                                | `typeof schema.infer`              |
+| [Effect Schema](https://effect.website/docs/schema/standard-schema/) | Through its Standard Schema adapter.                                                | Use the schema's inferred type.    |
+| [Ajv](https://ajv.js.org/) / JSON Schema                             | Requires an adapter to Standard Schema; a JSON Schema object alone is not accepted. | Depends on the schema and tooling. |
+
+Memoria depends on the Standard Schema contract, not on any of these validator implementations. Install your chosen library in your application.
+
+### Generate a schema from existing TypeScript types
+
+If you already maintain TypeScript models, generate the runtime schema during your build with tools such as [ts-to-zod](https://github.com/fabien0102/ts-to-zod):
+
+```ts
+// src/models.ts
+export interface User {
+  name: string
+  age: number
+}
+```
+
+```sh
+pnpm add zod
+pnpm add -D ts-to-zod
+pnpm exec ts-to-zod src/models.ts src/models.schema.ts
+```
+
+```ts
+import { createCache } from '@platformatic/memoria'
+import { userSchema } from './models.schema.js'
+
+const cache = createCache({ schema: userSchema })
+await cache.close()
+```
+
+Run generation again when the models change, and include it in your build or CI checks. Generators do not support every TypeScript construct. Constraints such as “integer”, “non-negative”, or “email” cannot be inferred from `number` or `string` alone; add supported annotations or define them in the schema.
+
+Other tools, such as [ts-json-schema-generator](https://github.com/vega/ts-json-schema-generator) and [typescript-json-schema](https://github.com/YousefED/typescript-json-schema), generate JSON Schema instead. Validate it with Ajv or another JSON Schema validator and expose that validator through a Standard Schema adapter.
+
+These are application build tools. Memoria cannot recover a runtime schema from `createCache<User>()` alone, because TypeScript types are erased.
+
+### Validation behavior
+
+Schemas run before `set()` changes data or invalidates descendants, and whenever an entry value is read, including internal cache hits, `withValues` listings, and iterator pages. Invalid values reject with `MEMORIA_VALIDATION_FAILED`; validation issues or the original validator exception are available in `error.cause`.
+
+The schema validates `entry.value`, not entry metadata. ID-only listings, deletion, and expiration metadata changes do not validate values. Synchronous and asynchronous validators are supported. Configure worker schemas in the thread where they run: schema objects are not transferred between threads. To protect all clients, configure the cache hosted by the worker server; a client schema additionally validates values before sending them and after receiving them.
+
+The schema's returned value is stored or returned. Use schemas whose input and output types match the cache value type and whose transformations are idempotent, such as trimming whitespace. Type-changing transforms are rejected by TypeScript. Validation can run more than once when composing caches, so avoid side effects.
+
 ## Common operations
 
 | Method                          | What it does                                                                                                                                               |
@@ -177,7 +275,8 @@ import { createWorkerCache } from '@platformatic/memoria'
 const cache = await createWorkerCache({ threadId: workerData.hostThreadId, name: 'shared' })
 try {
   await cache.set('worker:status', 'ready')
-  console.log((await cache.get('worker:status'))?.value)
+  const entry = await cache.get('worker:status')
+  console.log(entry?.value)
 } finally {
   await cache.close()
 }
@@ -211,23 +310,44 @@ try {
 }
 ```
 
-The cache methods stay the same. Configure defaults such as TTL directly on `createValkeyCache()`. Closing the cache releases its connections and local copies.
+The cache methods stay the same. Configure defaults such as TTL directly on `createValkeyCache()`. By default it creates and owns an in-memory cache for internal copies. Closing it releases its connections and that cache.
 
-For a mixed worker-thread and Valkey/Redis setup, use `createValkeyServer()` to host a Valkey cache in one thread:
+To compose a different internal cache, pass any `Cache<Entry<T>>` implementation:
 
 ```js
-import { createValkeyServer } from '@platformatic/memoria-valkey'
+import { createMemoryCache } from '@platformatic/memoria'
+import { createValkeyCache } from '@platformatic/memoria-valkey'
 
-const server = await createValkeyServer({
-  name: 'responses',
+const internal = createMemoryCache({ maxEntries: 1_000 })
+const cache = await createValkeyCache({
   prefix: 'responses',
-  connection: { host: '127.0.0.1', port: 6379 }
+  cache: internal,
+  closeCache: true
 })
 ```
 
-Workers connect with `createWorkerCache({ threadId: hostThreadId, name: 'responses' })` as in the worker example above. They share the server's cache, while Valkey/Redis stores the data across processes or hosts. Call `await server.close()` during shutdown; it also closes the cache created by the server.
+Ownership follows the worker server rules: an implicit cache is always owned; a supplied cache is borrowed unless `closeCache: true`. `maxEntries` and `expirationResolution` on `createValkeyCache()` configure only the implicit memory cache.
 
-See the [Valkey guide](packages/memoria-valkey/README.md) for cluster setup, ACL requirements, local copies, and invalidation tracking.
+For a mixed worker-thread and Valkey/Redis setup, explicitly compose a worker server with a Valkey cache:
+
+```js
+import { createWorkerServer } from '@platformatic/memoria'
+import { createValkeyCache } from '@platformatic/memoria-valkey'
+
+const cache = await createValkeyCache({
+  prefix: 'responses',
+  connection: { host: '127.0.0.1', port: 6379 }
+})
+const server = await createWorkerServer({
+  name: 'responses',
+  cache,
+  closeCache: true
+})
+```
+
+Workers connect with `createWorkerCache({ threadId: hostThreadId, name: 'responses' })` as in the worker example above. They share the server's cache, while Valkey/Redis stores the data across processes or hosts. Call `await server.close()` during shutdown; `closeCache: true` also closes the supplied Valkey cache, including on server setup failure.
+
+See the [Valkey guide](packages/memoria-valkey/README.md) for cluster setup, ACL requirements, internal copies, and invalidation tracking.
 
 ## Handle errors
 

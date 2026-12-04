@@ -2,6 +2,7 @@ import { Heap } from 'mnemonist'
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { MemoriaError, validateEntryNames, validateName, validateTagFilter } from './shared.ts'
+import { validateSchema, validateValue } from './schema.ts'
 import type {
   BaseListOptions,
   Cache,
@@ -73,7 +74,7 @@ export class MemoryCache<T = unknown> implements Cache<T> {
   #closeError?: Error
   #closePromise?: Promise<void>
   #requests: Set<Promise<unknown>>
-  #options: MemoryCacheOptions
+  #options: MemoryCacheOptions<T>
   #entries: Map<string, Entry<T>>
   #parents: Index
   #tags: Index
@@ -82,7 +83,8 @@ export class MemoryCache<T = unknown> implements Cache<T> {
   #due: number
   #deadlines: Deadlines
 
-  constructor (options: MemoryCacheOptions = {}) {
+  constructor (options: MemoryCacheOptions<T> = {}) {
+    validateSchema(options.schema)
     for (const key of ['ttl', 'staleTtl', 'maxEntries', 'expirationResolution'] as const) {
       const n = options[key]
       if (n !== undefined && (!Number.isSafeInteger(n) || n < 0)) {
@@ -169,7 +171,8 @@ export class MemoryCache<T = unknown> implements Cache<T> {
         throw new MemoriaError('The offset and limit must be non-negative safe integers.', 'MEMORIA_INVALID_OPTIONS')
       }
 
-      return (await this.#list({ ...options, offset, batchSize: limit })) as ListItem<T, O>[]
+      const entries = await this.#list({ ...options, offset, batchSize: limit })
+      return entries as ListItem<T, O>[]
     } finally {
       finishRequest()
     }
@@ -184,7 +187,8 @@ export class MemoryCache<T = unknown> implements Cache<T> {
         throw new MemoriaError('The offset and limit must be non-negative safe integers.', 'MEMORIA_INVALID_OPTIONS')
       }
 
-      return (await this.#listByTags(tags, { ...options, offset, batchSize: limit })) as ListItem<T, O>[]
+      const entries = await this.#listByTags(tags, { ...options, offset, batchSize: limit })
+      return entries as ListItem<T, O>[]
     } finally {
       finishRequest()
     }
@@ -199,11 +203,12 @@ export class MemoryCache<T = unknown> implements Cache<T> {
         throw new MemoriaError('The offset and limit must be non-negative safe integers.', 'MEMORIA_INVALID_OPTIONS')
       }
 
-      return (await this.#children(
+      const entries = await this.#children(
         key,
         { ...options, offset, batchSize: limit },
         this.#createTraversal(key, 'children', this.id)
-      )) as ListItem<T, O>[]
+      )
+      return entries as ListItem<T, O>[]
     } finally {
       finishRequest()
     }
@@ -311,10 +316,13 @@ export class MemoryCache<T = unknown> implements Cache<T> {
     this.#entries.clear()
   }
 
-  // withValue here is not used since the value is in memory anyway
-  async #read (id: string, _withValue = false): Promise<Entry<T> | undefined> {
+  async #read (id: string, withValue = false): Promise<Entry<T> | undefined> {
     validateName(id, 'id')
-    return this.#readLocalEntry(id)
+    const entry = this.#readLocalEntry(id)
+    if (entry && withValue && this.#options.schema) {
+      return { ...entry, value: await validateValue(this.#options.schema, entry.value) }
+    }
+    return entry
   }
 
   async #get (id: string, options: GetOptions): Promise<Entry<T> | undefined> {
@@ -364,6 +372,11 @@ export class MemoryCache<T = unknown> implements Cache<T> {
         'The ttl and staleTtl options must be non-negative safe integers.',
         'MEMORIA_INVALID_OPTIONS'
       )
+    }
+
+    // Validate before a rejected replacement can invalidate the existing dependency graph.
+    if (this.#options.schema) {
+      value = await validateValue(this.#options.schema, value)
     }
 
     // Keep the original creation time, but invalidate everything derived from the old value.
@@ -613,10 +626,7 @@ export class MemoryCache<T = unknown> implements Cache<T> {
     this.#schedule()
   }
 
-  #page (
-    ids: Iterable<string>,
-    options: ChildrenIteratorOptions
-  ): (string | Entry<T>)[] | Promise<(string | Entry<T>)[]> {
+  async #page (ids: Iterable<string>, options: ChildrenIteratorOptions): Promise<(string | Entry<T>)[]> {
     const now = Date.now()
     const entries = Array.from(ids, (id): Entry<T> => this.#readLocalEntry(id)!).filter(
       (entry): boolean => entry && (options.expired || !this.#isExpired(entry, now))
@@ -625,10 +635,16 @@ export class MemoryCache<T = unknown> implements Cache<T> {
 
     /* c8 ignore next - else */
     const start = options.offset ?? 0
-    return entries
-      .slice(start, start + (options.batchSize ?? Infinity))
-      .map((entry): string | Entry<T> =>
-        options.withValues ? { ...entry, tags: [...entry.tags], parentIds: [...entry.parentIds] } : entry.id)
+    const page: (string | Entry<T>)[] = []
+    for (const entry of entries.slice(start, start + (options.batchSize ?? Infinity))) {
+      if (options.withValues) {
+        const value = this.#options.schema ? await validateValue(this.#options.schema, entry.value) : entry.value
+        page.push({ ...entry, value, tags: [...entry.tags], parentIds: [...entry.parentIds] })
+      } else {
+        page.push(entry.id)
+      }
+    }
+    return page
   }
 
   #createRequest (): Unsubscribe {
@@ -681,10 +697,10 @@ export class MemoryCache<T = unknown> implements Cache<T> {
   }
 }
 
-export function createMemoryCache<T = unknown> (options?: MemoryCacheOptions): Cache<T> {
+export function createMemoryCache<T = unknown> (options?: MemoryCacheOptions<T>): Cache<T> {
   return new MemoryCache<T>(options)
 }
 
-export function createCache<T = unknown> (options?: MemoryCacheOptions): Cache<T> {
+export function createCache<T = unknown> (options?: MemoryCacheOptions<T>): Cache<T> {
   return new MemoryCache<T>(options)
 }

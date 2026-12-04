@@ -2,8 +2,8 @@ import { Cluster, Redis } from 'iovalkey'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { test, type TestContext, after, before, describe } from 'node:test'
-import { type Cache, Protocol, createWorkerCache } from '@platformatic/memoria'
-import { createValkeyCache, createValkeyServer, ValkeyCache, type ValkeyCacheOptions } from '../../src/index.ts'
+import { type Cache, Protocol, createWorkerCache, createWorkerServer } from '@platformatic/memoria'
+import { createValkeyCache, ValkeyCache, type ValkeyCacheOptions } from '../../src/index.ts'
 import { setTimeout } from 'node:timers/promises'
 
 describe('cluster', () => {
@@ -70,10 +70,11 @@ describe('cluster', () => {
       release.resolve()
     }
     await Promise.all([pending, closing])
-    assert.equal((await reader.get('during-close'))?.value, 1)
+    const entry = await reader.get('during-close')
+    assert.equal(entry?.value, 1)
   })
 
-  test('a superseded cluster write cannot replace a newer local copy', { timeout: 15000 }, async t => {
+  test('a superseded cluster write cannot replace a newer internal copy', { timeout: 15000 }, async t => {
     const { writer } = await clusterPair(t, 'pubsub')
     await writer.set('key', 0)
     const stored = Promise.withResolvers<void>()
@@ -99,12 +100,14 @@ describe('cluster', () => {
     await stored.promise
     try {
       await writer.set('key', 2)
-      assert.equal((await writer.get('key'))?.value, 2)
+      const current = await writer.get('key')
+      assert.equal(current?.value, 2)
     } finally {
       release.resolve()
       await older
     }
-    assert.equal((await writer.get('key'))?.value, 2)
+    const retained = await writer.get('key')
+    assert.equal(retained?.value, 2)
   })
 
   test('cluster pagination reads values across independent key slots', { timeout: 15000 }, async t => {
@@ -358,11 +361,52 @@ describe('cache', () => {
       const { a, b, store } = await peers(t)
       assert.equal(store.status, 'ready')
       await a.set('ready', new Map([['key', 123n]]))
-      assert.deepEqual((await b.get('ready'))?.value, new Map([['key', 123n]]))
+      const ready = await b.get('ready')
+      assert.deepEqual(ready?.value, new Map([['key', 123n]]))
       await a.delete('ready')
       assert.equal(await b.get('missing'), undefined)
       await a.delete('missing')
       await a.updateValidity('missing', null)
+    })
+
+    test('schemas validate writes, remote reads, listings, and iterators', async t => {
+      const schema = {
+        '~standard': {
+          version: 1 as const,
+          vendor: 'test',
+          validate (value: unknown) {
+            return typeof value === 'number' && value >= 0
+              ? { value }
+              : { issues: [{ message: 'A non-negative number is required.' }] }
+          }
+        }
+      }
+      const { a, b, prefix } = await peers(t, { schema })
+      await a.set('parent', 1)
+      await a.set('child', 2, { parentIds: ['parent'], tags: ['users'] })
+      await assert.rejects(a.set('parent', -1), { code: 'MEMORIA_VALIDATION_FAILED' })
+      const preserved = await a.get('child')
+      assert.equal(preserved?.value, 2)
+
+      // Simulate data written by a client that does not enforce this schema.
+      const { Packr } = await import('msgpackr')
+      const codec = new Packr({ moreTypes: true })
+      await admin.hset(`${prefix}:v2:entry::{child}`, 'value', codec.pack(-1))
+      await assert.rejects(b.get('child'), { code: 'MEMORIA_VALIDATION_FAILED' })
+      await assert.rejects(b.list({ withValues: true }), { code: 'MEMORIA_VALIDATION_FAILED' })
+      await assert.rejects(b.listByTags(['users'], { withValues: true }), { code: 'MEMORIA_VALIDATION_FAILED' })
+      await assert.rejects(b.children('parent', { withValues: true }), { code: 'MEMORIA_VALIDATION_FAILED' })
+      await assert.rejects(Array.fromAsync(b.listIterator({ withValues: true, batchSize: 1 })), {
+        code: 'MEMORIA_VALIDATION_FAILED'
+      })
+      await assert.rejects(Array.fromAsync(b.listByTagsIterator(['users'], { withValues: true })), {
+        code: 'MEMORIA_VALIDATION_FAILED'
+      })
+      await assert.rejects(Array.fromAsync(b.childrenIterator('parent', { withValues: true })), {
+        code: 'MEMORIA_VALIDATION_FAILED'
+      })
+      assert.deepEqual(await b.listByTags(['users']), ['child'])
+      await b.delete('child')
     })
 
     test('invalid names and pagination reject before changing entries', async t => {
@@ -381,7 +425,8 @@ describe('cache', () => {
       await assert.rejects(store.list({ offset: -1, limit: 1 }), {
         code: 'MEMORIA_INVALID_OPTIONS'
       })
-      assert.equal((await a.get('child'))?.value, 2)
+      const child = await a.get('child')
+      assert.equal(child?.value, 2)
     })
 
     test('literal names are stored in entry, parent, tag and global keys', async t => {
@@ -404,8 +449,9 @@ describe('cache', () => {
         await admin.hset(index, id, 1)
       }
       assert.deepEqual(await Array.fromAsync(b.listIterator({ offset: 1, batchSize: 2 })), ['b', 'c'])
+      const entries = await b.list({ withValues: true })
       assert.deepEqual(
-        (await b.list({ withValues: true })).map(entry => entry.value),
+        entries.map(entry => entry.value),
         ['a', 'b', 'c']
       )
     })
@@ -415,10 +461,13 @@ describe('cache', () => {
       await a.set('a', 1, { parentIds: ['b'] })
       await a.set('b', 2, { parentIds: ['a'], ttl: 60000 })
       await a.set('c', 3, { parentIds: ['a', 'b'], tags: ['one', 'both'] })
-      assert.equal((await b.get('a'))?.expiresAt, (await b.get('b'))?.expiresAt)
+      const parent = await b.get('a')
+      const child = await b.get('b')
+      assert.equal(parent?.expiresAt, child?.expiresAt)
       assert.deepEqual(await b.children('a', { recursive: true }), ['b', 'c'])
+      const children = await b.children('a', { withValues: true })
       assert.deepEqual(
-        (await b.children('a', { withValues: true })).map(entry => entry.value),
+        children.map(entry => entry.value),
         [2, 3]
       )
       assert.deepEqual(await b.listByTags([['one', 'both'], []]), ['c'])
@@ -426,7 +475,7 @@ describe('cache', () => {
       assert.deepEqual(await b.list(), [])
     })
 
-    test('rewrites invalidate local copies, descendants and old tag membership', async t => {
+    test('rewrites invalidate internal copies, descendants and old tag membership', async t => {
       const { a, b, prefix } = await peers(t)
       await a.set('tagged', 1, { tags: ['old'] })
       await a.set('child', 2, { parentIds: ['tagged'] })
@@ -434,8 +483,10 @@ describe('cache', () => {
       const update = peerMessage(t, prefix, 'tagged')
       await a.set('tagged', 42, { tags: ['new'] })
       await update
-      assert.equal((await b.get('tagged'))?.value, 42)
-      assert.equal((await b.get('tagged'))?.createdAt, previous?.createdAt)
+      const updated = await b.get('tagged')
+      assert.equal(updated?.value, 42)
+      const retained = await b.get('tagged')
+      assert.equal(retained?.createdAt, previous?.createdAt)
       assert.equal(await b.get('child'), undefined)
       assert.deepEqual(await b.listByTags(['old']), [])
       assert.deepEqual(
@@ -451,7 +502,8 @@ describe('cache', () => {
       await a.set('child', 2, { parentIds: ['root'] })
       const at = Date.now() + 60000
       await a.updateValidity('root', at)
-      assert.equal((await b.get('child'))?.expiresAt, at)
+      const child = await b.get('child')
+      assert.equal(child?.expiresAt, at)
       assert.deepEqual(await admin.call('HPEXPIRETIME', index, 'FIELDS', 1, 'child'), [at])
       await a.updateValidity('root', null)
       await a.updateValidity('child', null)
@@ -465,7 +517,8 @@ describe('cache', () => {
       await a.set('old', 1)
       await admin.hset(`${prefix}:v2:entry::{old}`, 'staleAt', 1)
       assert.equal(await b.get('old'), undefined)
-      assert.equal((await b.get('old', { allowStale: true }))?.value, 1)
+      const stale = await b.get('old', { allowStale: true })
+      assert.equal(stale?.value, 1)
       await a.updateValidity('old', 0)
       await setTimeout(10)
       assert.equal(await b.get('old', { allowStale: true }), undefined)
@@ -478,36 +531,41 @@ describe('cache', () => {
       const { a, b } = await peers(t)
       await a.set('parent', 1, { ttl: 120000 })
       await a.set('child', 2, { parentIds: ['parent'], ttl: 30000 })
-      const before = (await a.get('child'))!
+      const before = await a.get('child')
+      assert.ok(before)
       await a.updateValidity('parent', Date.now() + 60000)
-      assert.equal((await a.get('child'))?.expiresAt, before.expiresAt)
+      const limited = await a.get('child')
+      assert.equal(limited?.expiresAt, before.expiresAt)
       await a.updateValidity('child', null)
-      const bound = (await a.get('parent'))!.expiresAt
-      assert.equal((await a.get('child'))?.expiresAt, bound)
+      const parent = await a.get('parent')
+      const extended = await a.get('child')
+      assert.ok(parent)
+      assert.equal(extended?.expiresAt, parent.expiresAt)
       await a.updateValidity('child', null)
-      assert.equal((await a.get('child'))?.expiresAt, bound)
+      const retained = await a.get('child')
+      assert.equal(retained?.expiresAt, parent.expiresAt)
+      const children = await b.children('parent', { expired: true, withValues: true })
       assert.deepEqual(
-        (await b.children('parent', { expired: true, withValues: true })).map(entry => entry.id),
+        children.map(entry => entry.id),
         ['child']
       )
     })
 
-    test('a full local cache does not reject backend writes', async t => {
+    test('a full internal cache does not reject backend writes', async t => {
       const { a, b } = await peers(t, { maxEntries: 0 })
       await a.set('a', 1)
       await a.set('b', 2)
-      assert.equal((await b.get('a'))?.value, 1)
-      assert.equal((await b.get('b'))?.value, 2)
+      const first = await b.get('a')
+      const second = await b.get('b')
+      assert.equal(first?.value, 1)
+      assert.equal(second?.value, 2)
     })
 
     test('serialization failures are coded and metadata-only access bypasses decoding', async t => {
       const { a, b, prefix } = await peers(t)
-      await assert.rejects(
-        a.set('unsupported', () => {}),
-        { code: 'MEMORIA_SERIALIZATION_FAILED' }
-      )
+      await assert.rejects(a.set('unsupported', Symbol('unsupported')), { code: 'MEMORIA_SERIALIZATION_FAILED' })
       await a.set('corrupt', 1)
-      await admin.hset(`${prefix}:v2:entry::{corrupt}`, 'value', 'not v8')
+      await admin.hset(`${prefix}:v2:entry::{corrupt}`, 'value', Buffer.from([0xdb]))
       assert.deepEqual(await b.list(), ['corrupt'])
       await assert.rejects(b.get('corrupt'), { code: 'MEMORIA_SERIALIZATION_FAILED' })
       await b.delete('corrupt')
@@ -556,27 +614,31 @@ describe('cache', () => {
     test('custom serializers are used for values but not ID-only listings', async t => {
       let decoded = 0
       const { a, b } = await peers(t, {
-        serializer: {
-          serialize: value => Buffer.from(String(value)),
-          deserialize: bytes => {
-            decoded++
-            return bytes.toString()
-          }
+        serializer: value => Buffer.from(String(value)),
+        deserializer: bytes => {
+          decoded++
+          return bytes.toString()
         }
       })
       await a.set('a', 'payload')
       assert.deepEqual(await b.list(), ['a'])
       assert.equal(decoded, 0)
-      assert.equal((await b.get('a'))?.value, 'payload')
+      const entry = await b.get('a')
+      assert.equal(entry?.value, 'payload')
       assert.equal(decoded, 1)
     })
 
-    test('native tracking invalidates local copies after external deletion', async t => {
+    test('native tracking invalidates internal copies after external deletion', async t => {
       const { a, prefix } = await peers(t, { tracking: 'native' })
       await a.set('a', 1)
-      assert.equal((await a.get('a'))?.value, 1)
+      const initial = await a.get('a')
+      assert.equal(initial?.value, 1)
       await admin.del(`${prefix}:v2:entry::{a}`)
-      for (let i = 0; i < 100 && (await a.get('a')); i++) {
+      for (let i = 0; i < 100; i++) {
+        const entry = await a.get('a')
+        if (!entry) {
+          break
+        }
         await setTimeout(5)
       }
       assert.equal(await a.get('a'), undefined)
@@ -611,27 +673,32 @@ describe('cache', () => {
         release.resolve()
       }
       await pending
-      assert.equal((await b.get('key'))?.value, 2)
+      const updated = await b.get('key')
+      assert.equal(updated?.value, 2)
     })
 
-    test('Valkey server factories own newly created caches and borrow supplied ones', async t => {
+    test('worker servers explicitly own or borrow composed Valkey caches', async t => {
       const store = await createValkeyCache({ prefix: `factory:${randomUUID()}`, connection })
       t.after(() => store.close())
-      const shared = await createValkeyServer({ name: 'shared', cache: store })
+      const shared = await createWorkerServer({ name: 'shared', cache: store })
       await shared.close()
       assert.equal(store.status, 'ready')
-      const server = await createValkeyServer({ name: 'owned', prefix: `factory:${randomUUID()}`, connection })
-      const { port1, port2 } = new (await import('node:worker_threads')).MessageChannel()
+      const owned = await createValkeyCache({ prefix: `factory:${randomUUID()}`, connection })
+      const server = await createWorkerServer({ name: 'owned', cache: owned, closeCache: true })
+      const { MessageChannel } = await import('node:worker_threads')
+      const { port1, port2 } = new MessageChannel()
       process.emit('workerMessage', { type: Protocol.CONNECT, name: 'owned', port: port2 }, 0)
       const cache = await createWorkerCache({ messagePort: port1 })
       t.after(() => cache.close())
       t.after(() => server.close())
       await cache.set('ready', 1)
-      assert.equal((await cache.get('ready'))?.value, 1)
+      const ready = await cache.get('ready')
+      assert.equal(ready?.value, 1)
       await cache.delete('ready')
       await cache.close()
       await server.close()
       assert.equal(server.status, 'closed')
+      assert.equal(owned.status, 'closed')
     })
 
     test('child iterators page complete entries and preserve recursive order', async t => {
