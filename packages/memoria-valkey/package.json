@@ -1,0 +1,35 @@
+{
+  "name": "@platformatic/memoria-valkey",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "A dependency-aware Valkey and Redis cache for Memoria",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/platformatic/memoria.git",
+    "directory": "packages/memoria-valkey"
+  },
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "node --test --test-reporter=cleaner-spec-reporter 'test/**/*.test.ts'",
+    "test:coverage": "c8 -c ../../test/config/c8-config.json node --test --test-reporter=cleaner-spec-reporter 'test/**/*.test.ts'"
+  },
+  "dependencies": {
+    "iovalkey": "^0.4.0",
+    "msgpackr": "^1.12.1"
+  },
+  "peerDependencies": {
+    "@platformatic/memoria": "workspace:^"
+  },
+  "devDependencies": {
+    "@platformatic/memoria": "workspace:^"
+  }
+}

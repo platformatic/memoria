@@ -1,0 +1,33 @@
+{
+  "name": "@platformatic/memoria",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "A dependency-aware cache for Node.js and worker threads",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/platformatic/memoria.git",
+    "directory": "packages/memoria"
+  },
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./validators": {
+      "types": "./dist/validators.d.ts",
+      "default": "./dist/validators.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "node --test --test-reporter=cleaner-spec-reporter \"test/**/*.test.ts\"",
+    "test:coverage": "c8 -c ../../test/config/c8-config.json node --test --test-reporter=cleaner-spec-reporter \"test/**/*.test.ts\""
+  },
+  "dependencies": {
+    "@standard-schema/spec": "^1.1.0",
+    "mnemonist": "^0.40.8"
+  }
+}

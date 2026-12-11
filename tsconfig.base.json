@@ -1,0 +1,7 @@
+{
+  "extends": "@platformatic/tsconfig",
+  "compilerOptions": {
+    "types": ["node"],
+    "declaration": true
+  }
+}

@@ -1,0 +1,1000 @@
+import { Cluster, Redis } from 'iovalkey'
+import assert from 'node:assert/strict'
+import { test, describe } from 'node:test'
+import {
+  MemoryCache,
+  Protocol,
+  createWorkerCache,
+  createWorkerServer,
+  type Entry,
+  type Cache
+} from '@platformatic/memoria'
+import { createValkeyCache, ValkeyCache } from '../src/index.ts'
+import { setImmediate } from 'node:timers/promises'
+import { mockDriver, storedEntry } from './driver.ts'
+import { Packr } from 'msgpackr'
+import { registerHooks } from 'node:module'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
+import { MessageChannel } from 'node:worker_threads'
+
+const codec = new Packr({ moreTypes: true })
+const serialize = (value: unknown): Buffer => codec.pack(value)
+const deserialize = (bytes: Buffer): unknown => codec.unpack(bytes)
+
+const numberSchema = {
+  '~standard': {
+    version: 1 as const,
+    vendor: 'test',
+    validate (value: unknown) {
+      return typeof value === 'number' && value >= 0
+        ? { value }
+        : { issues: [{ message: 'A non-negative number is required.' }] }
+    }
+  }
+}
+
+describe('schema validation', () => {
+  test('invalid schemas reject construction', () => {
+    assert.throws(() => new ValkeyCache({ prefix: 'schema', schema: {} as never }), {
+      code: 'MEMORIA_INVALID_OPTIONS'
+    })
+  })
+
+  test('invalid writes reject before contacting storage or invalidating copies', async t => {
+    const driver = mockDriver(t)
+    const cache = await createValkeyCache({ prefix: 'schema', schema: numberSchema })
+    t.after(() => cache.close())
+    driver.entries.set('schema:v2:entry::{a}', storedEntry('a', 1))
+    await assert.rejects(cache.set('a', -1), { code: 'MEMORIA_VALIDATION_FAILED' })
+    assert.deepEqual(driver.reads, [])
+    const entry = await cache.get('a')
+    assert.equal(entry?.value, 1)
+  })
+
+  test('both backend values and internal cache hits are validated', async t => {
+    const driver = mockDriver(t)
+    const internal = new MemoryCache<Entry<number>>()
+    const cache = await createValkeyCache({
+      prefix: 'schema',
+      schema: numberSchema,
+      cache: internal,
+      closeCache: true
+    })
+    t.after(() => cache.close())
+    const key = 'schema:v2:entry::{a}'
+    driver.entries.set(key, storedEntry('a', -1))
+    await assert.rejects(cache.get('a'), { code: 'MEMORIA_VALIDATION_FAILED' })
+    assert.deepEqual(await internal.list(), [])
+    driver.entries.set(key, storedEntry('a', 1))
+    const first = await cache.get('a')
+    const hit = await cache.get('a')
+    assert.equal(first?.value, 1)
+    assert.equal(hit?.value, 1)
+    const ids = await internal.list()
+    const copy = await internal.get(ids[0])
+    assert.ok(copy)
+    copy.value.value = -1
+    await assert.rejects(cache.get('a'), { code: 'MEMORIA_VALIDATION_FAILED' })
+  })
+})
+
+describe('lifecycle', () => {
+  for (const closeCache of [false, true]) {
+    test(`await using closes Valkey connections and respects cache ownership (owned: ${closeCache})`, async t => {
+      const driver = mockDriver(t)
+      const internal = new MemoryCache<Entry<number>>()
+      t.after(() => internal.close())
+      const closeInternal = t.mock.method(internal, 'close')
+      let disposed: Cache<number>
+      {
+        await using cache = await createValkeyCache<number>({ prefix: 'dispose', cache: internal, closeCache })
+        disposed = cache
+        driver.entries.set('dispose:v2:entry::{a}', storedEntry('a', 1))
+        const entry = await cache.get('a')
+        assert.equal(entry?.value, 1)
+      }
+
+      assert.equal(disposed.status, 'closed')
+      assert.equal(internal.status, closeCache ? 'closed' : 'ready')
+      assert.equal(closeInternal.mock.callCount(), closeCache ? 1 : 0)
+      assert.equal(disposed[Symbol.asyncDispose](), disposed.close())
+    })
+  }
+
+  test('unsupported commands and ended connections reject factory setup', async t => {
+    mockDriver(t)
+    const probe = t.mock.method(Redis.prototype, 'call', async () => [null])
+    await assert.rejects(createValkeyCache({ prefix: 'probe' }), { code: 'MEMORIA_STORAGE_ERROR', message: /HSETEX/ })
+    probe.mock.restore()
+    t.mock.method(Redis.prototype, 'connect', async function (this: Redis): Promise<void> {
+      this.emit('end')
+    })
+    await assert.rejects(createValkeyCache({ prefix: 'ended' }), {
+      code: 'MEMORIA_STORAGE_ERROR',
+      message: /ended before it was ready/
+    })
+  })
+
+  for (const cluster of [false, true]) {
+    test(`capability-probe ACL restrictions reject setup and release connections (cluster: ${cluster})`, async t => {
+      const driver = mockDriver(t, 2)
+      const cause = Object.assign(new Error('NOPERM command probe denied'), { name: 'ReplyError' })
+      const probe = t.mock.method(Redis.prototype, 'call', async function (this: Redis): Promise<unknown> {
+        // A single denied primary must reject the entire cluster setup.
+        if (!cluster || this === driver.nodes[1]) {
+          throw cause
+        }
+        return [{}]
+      })
+      const disconnect = t.mock.method(cluster ? Cluster.prototype : Redis.prototype, 'disconnect')
+      await assert.rejects(
+        createValkeyCache({
+          prefix: 'restricted',
+          tracking: 'pubsub',
+          ...(cluster ? { nodes: [{ host: 'localhost', port: 7001 }] } : {})
+        }),
+        { code: 'MEMORIA_STORAGE_ERROR', cause }
+      )
+      assert.deepEqual(
+        probe.mock.calls.map(call => call.arguments),
+        Array.from({ length: cluster ? 2 : 1 }, () => ['COMMAND', 'INFO', 'HSETEX'])
+      )
+      assert.equal(disconnect.mock.callCount(), 1)
+      assert.equal(disconnect.mock.calls[0].this, cluster ? driver.clusters[0] : driver.clients[0])
+      assert.equal(driver.subscribers.length, 0)
+    })
+  }
+
+  test('a cache can retry connection setup and rejects operations before readiness and after close', async t => {
+    mockDriver(t)
+    const store = new ValkeyCache({ prefix: 'retry' })
+    await assert.rejects(store.get('a'), { code: 'MEMORIA_NOT_CONNECTED' })
+    const cause = new Error('temporary probe failure')
+    t.mock.method(
+      Redis.prototype,
+      'call',
+      async (): Promise<never> => {
+        throw cause
+      },
+      { times: 1 }
+    )
+    await assert.rejects(store.connect(), { code: 'MEMORIA_STORAGE_ERROR', cause })
+    const connecting = store.connect()
+    assert.equal(store.connect(), connecting)
+    await connecting
+    await store.connect()
+    await store.close()
+    await assert.rejects(store.connect(), { code: 'MEMORIA_CLOSED' })
+    await assert.rejects(store.get('a'), { code: 'MEMORIA_CLOSED' })
+    assert.throws(() => store.onClose(() => {}), { code: 'MEMORIA_CLOSED' })
+  })
+
+  test('closing during subscription setup prevents late readiness', async t => {
+    mockDriver(t)
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<number>()
+    t.mock.method(Redis.prototype, 'subscribe', () => {
+      started.resolve()
+      return release.promise
+    })
+    const store = new ValkeyCache({ prefix: 'closing', tracking: 'pubsub' })
+    const connecting = assert.rejects(store.connect(), { code: 'MEMORIA_CLOSED' })
+    await started.promise
+    const closing = store.close()
+    assert.equal(store.status, 'closing')
+    release.resolve(1)
+    await Promise.all([connecting, closing])
+    assert.equal(store.status, 'closed')
+  })
+
+  test('close listeners can unsubscribe and synchronous failures stop subsequent notifications', async t => {
+    mockDriver(t)
+    const store = await createValkeyCache({ prefix: 'listeners' })
+    const cause = new Error('close listener failed')
+    const removed = t.mock.fn()
+    store.onClose(removed)()
+    store.onClose((): never => {
+      throw cause
+    })
+    const closed = t.mock.fn()
+    store.onClose(closed)
+    await assert.rejects(store.close(), cause)
+    assert.equal(removed.mock.callCount(), 0)
+    assert.equal(closed.mock.callCount(), 0)
+  })
+
+  test('cluster refresh invalidates internal copies when primaries leave and ignores stale refreshes after close', async t => {
+    const driver = mockDriver(t, 2)
+    driver.entries.set('cache:v2:entry::{a}', storedEntry('a', 1))
+    const store = await createValkeyCache({ prefix: 'cache', nodes: [{ host: 'localhost', port: 7001 }] })
+    const cache = store
+    const disconnect = t.mock.method(driver.subscribers[1], 'disconnect')
+    driver.nodes.pop()
+    driver.clusters[0].emit('refresh')
+    await setImmediate()
+    assert.equal(disconnect.mock.callCount(), 1)
+    await store.close()
+    driver.clusters[0].emit('refresh')
+    await cache.close()
+  })
+
+  test('cluster reconciliation failures warn and late readiness cannot reactivate a removed primary', async t => {
+    const driver = mockDriver(t, 1)
+    const store = await createValkeyCache({ prefix: 'refresh', nodes: [{ host: 'localhost', port: 7001 }] })
+    t.after(() => store.close())
+    const cause = new Error('duplicate subscription failed')
+    const extra = new Redis({ lazyConnect: true })
+    t.mock.method(extra, 'duplicate', (): never => {
+      throw cause
+    })
+    const warn = t.mock.method(process, 'emitWarning', (): void => {})
+    driver.nodes.push(extra)
+    driver.clusters[0].emit('refresh')
+    await setImmediate()
+    assert.equal(warn.mock.calls[0].arguments[0], cause)
+  })
+
+  test('a removed primary ignores an outstanding subscription acknowledgment', async t => {
+    const driver = mockDriver(t, 1)
+    const store = await createValkeyCache({
+      prefix: 'removed',
+      nodes: [{ host: 'localhost', port: 7001 }],
+      tracking: 'pubsub'
+    })
+    t.after(() => store.close())
+    const warn = t.mock.method(process, 'emitWarning', (): void => {})
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<number>()
+    t.mock.method(Redis.prototype, 'subscribe', () => {
+      started.resolve()
+      return release.promise
+    })
+    driver.nodes.push(new Redis({ lazyConnect: true }))
+    driver.clusters[0].emit('refresh')
+    await started.promise
+    driver.nodes.pop()
+    driver.clusters[0].emit('refresh')
+    release.resolve(1)
+    await setImmediate()
+    assert.ok(
+      warn.mock.calls.some(
+        call =>
+          call.arguments[0] instanceof Error &&
+          'code' in call.arguments[0] &&
+          call.arguments[0].code === 'MEMORIA_STORAGE_ERROR'
+      )
+    )
+    await store.close()
+  })
+
+  test('connection cleanup failures warn without replacing the setup failure', async t => {
+    mockDriver(t)
+    const setup = new Error('capability probe failed')
+    const cleanup = new Error('socket cleanup failed')
+    t.mock.method(Redis.prototype, 'call', async (): Promise<never> => {
+      throw setup
+    })
+    t.mock.method(Redis.prototype, 'disconnect', (): never => {
+      throw cleanup
+    })
+    const warn = t.mock.method(process, 'emitWarning', (): void => {})
+    await assert.rejects(createValkeyCache({ prefix: 'cleanup' }), { code: 'MEMORIA_STORAGE_ERROR', cause: setup })
+    assert.equal(warn.mock.calls[0].arguments[0], cleanup)
+  })
+
+  test('server setup failure respects explicit Valkey cache ownership', async t => {
+    mockDriver(t)
+    const borrowed = await createValkeyCache({ prefix: 'borrowed' })
+    const cause = new Error('server listener registration failed')
+    t.mock.method(process, 'on', (): never => {
+      throw cause
+    })
+    await assert.rejects(createWorkerServer({ name: 'borrowed', cache: borrowed }), {
+      code: 'MEMORIA_INITIALIZATION_FAILED',
+      cause
+    })
+    assert.equal(borrowed.status, 'ready')
+    const owned = await createValkeyCache({ prefix: 'owned' })
+    await assert.rejects(createWorkerServer({ name: 'owned', cache: owned, closeCache: true }), {
+      code: 'MEMORIA_INITIALIZATION_FAILED',
+      cause
+    })
+    await owned.close()
+    assert.equal(owned.status, 'closed')
+    await borrowed.close()
+  })
+})
+
+describe('internal-cache', () => {
+  test('slow internal fills do not serialize unrelated reads or survive invalidation', async t => {
+    const driver = mockDriver(t)
+    const internal = new MemoryCache<Entry<number>>()
+    const cache = await createValkeyCache<number>({ prefix: 'cache', cache: internal, closeCache: true })
+    t.after(() => cache.close())
+    driver.entries.set('cache:v2:entry::{a}', storedEntry('a', 1))
+    driver.entries.set('cache:v2:entry::{b}', storedEntry('b', 2))
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const set = internal.set.bind(internal)
+    t.mock.method(
+      internal,
+      'set',
+      async (...args: Parameters<typeof internal.set>) => {
+        started.resolve()
+        await release.promise
+        return set(...args)
+      },
+      { times: 1 }
+    )
+
+    const pending = cache.get('a')
+    await started.promise
+    try {
+      const unrelated = await cache.get('b')
+      assert.equal(unrelated?.value, 2)
+      driver.entries.set('cache:v2:entry::{a}', storedEntry('a', 3))
+      driver.subscribers[0].emit('messageBuffer', Buffer.from('__redis__:invalidate'), [
+        Buffer.from('cache:v2:entry::{a}')
+      ])
+      const updated = await cache.get('a')
+      assert.equal(updated?.value, 3)
+    } finally {
+      release.resolve()
+    }
+
+    await pending
+    await setImmediate()
+    const updated = await cache.get('a')
+    assert.equal(updated?.value, 3)
+  })
+
+  test('an internal cache read completing after invalidation cannot return the old copy', async t => {
+    const driver = mockDriver(t)
+    const internal = new MemoryCache<Entry<number>>()
+    const cache = await createValkeyCache<number>({ prefix: 'cache', cache: internal, closeCache: true })
+    t.after(() => cache.close())
+    const key = 'cache:v2:entry::{a}'
+    driver.entries.set(key, storedEntry('a', 1))
+    await cache.get('a')
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const get = internal.get.bind(internal)
+    t.mock.method(
+      internal,
+      'get',
+      async (...args: Parameters<typeof internal.get>) => {
+        const entry = await get(...args)
+        started.resolve()
+        await release.promise
+        return entry
+      },
+      { times: 1 }
+    )
+    const pending = cache.get('a')
+    await started.promise
+    driver.entries.set(key, storedEntry('a', 2))
+    driver.subscribers[0].emit('messageBuffer', Buffer.from('__redis__:invalidate'), [Buffer.from(key)])
+    release.resolve()
+    const updated = await pending
+    assert.equal(updated?.value, 2)
+  })
+
+  test('shutdown waits for background invalidations before closing the internal cache', async t => {
+    const driver = mockDriver(t)
+    const internal = new MemoryCache<Entry<number>>()
+    const cache = await createValkeyCache<number>({ prefix: 'cache', cache: internal, closeCache: true })
+    t.after(() => cache.close())
+    const key = 'cache:v2:entry::{a}'
+    driver.entries.set(key, storedEntry('a', 1))
+    await cache.get('a')
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const remove = internal.delete.bind(internal)
+    t.mock.method(
+      internal,
+      'delete',
+      async (id: string) => {
+        started.resolve()
+        await release.promise
+        return remove(id)
+      },
+      { times: 1 }
+    )
+    driver.subscribers[0].emit('messageBuffer', Buffer.from('__redis__:invalidate'), [Buffer.from(key)])
+    await started.promise
+    const closing = cache.close()
+    await setImmediate()
+    assert.equal(internal.status, 'ready')
+    release.resolve()
+    await closing
+    assert.equal(internal.status, 'closed')
+  })
+
+  test('a worker cache can be composed as the internal cache', async t => {
+    const driver = mockDriver(t)
+    const server = await createWorkerServer<Entry<number>>({ name: 'internal' })
+    const { port1, port2 } = new MessageChannel()
+    process.emit('workerMessage', { type: Protocol.CONNECT, name: 'internal', port: port2 }, 0)
+    const internal = await createWorkerCache<Entry<number>>({ messagePort: port1 })
+    const store = await createValkeyCache<number>({ prefix: 'cache', cache: internal })
+    t.after(async () => {
+      await store.close()
+      await internal.close()
+      await server.close()
+    })
+    const key = 'cache:v2:entry::{a}'
+    driver.entries.set(key, storedEntry('a', 1))
+    const first = await store.get('a')
+    assert.equal(first?.value, 1)
+    driver.entries.set(key, storedEntry('a', 2))
+    driver.subscribers[0].emit('close')
+    const updated = await store.get('a')
+    assert.equal(updated?.value, 2)
+    await store.close()
+    assert.deepEqual(await internal.list(), [])
+    assert.equal(internal.status, 'ready')
+  })
+
+  for (const closeCache of [undefined, false, true]) {
+    test(`a supplied cache follows server ownership rules (closeCache: ${closeCache})`, async t => {
+      const driver = mockDriver(t)
+      const internal = new MemoryCache<Entry<number>>()
+      t.after(() => internal.close())
+      const unrelated: Entry<number> = {
+        id: 'unrelated',
+        value: 9,
+        tags: [],
+        parentIds: [],
+        createdAt: 0,
+        updatedAt: 0,
+        staleAt: null,
+        expiresAt: null
+      }
+      await internal.set('unrelated', unrelated)
+      const store = await createValkeyCache<number>({ prefix: 'cache', cache: internal, closeCache })
+      t.after(() => store.close())
+      const key = 'cache:v2:entry::{a}'
+      driver.entries.set(key, storedEntry('a', 1))
+      const first = await store.get('a')
+      const internalIds = await internal.list()
+      assert.equal(first?.value, 1)
+      assert.equal(internalIds.length, 2)
+
+      // Reconnection invalidates this instance's copies, not unrelated cache data.
+      driver.entries.set(key, storedEntry('a', 2))
+      driver.subscribers[0].emit('close')
+      const updated = await store.get('a')
+      const retained = await internal.get('unrelated')
+      assert.equal(updated?.value, 2)
+      assert.deepEqual(retained?.value, unrelated)
+      await store.close()
+      assert.equal(internal.status, closeCache === true ? 'closed' : 'ready')
+      if (closeCache !== true) {
+        assert.deepEqual(await internal.list(), ['unrelated'])
+      }
+    })
+
+    test(`failed setup respects internal cache ownership (closeCache: ${closeCache})`, async t => {
+      mockDriver(t)
+      const internal = new MemoryCache<Entry<unknown>>()
+      t.after(() => internal.close())
+      t.mock.method(Redis.prototype, 'call', async () => [null])
+      await assert.rejects(createValkeyCache({ prefix: 'cache', cache: internal, closeCache }), {
+        code: 'MEMORIA_STORAGE_ERROR'
+      })
+      assert.equal(internal.status, closeCache === true ? 'closed' : 'ready')
+    })
+  }
+
+  test('a closed supplied cache rejects construction', async () => {
+    const internal = new MemoryCache<Entry<unknown>>()
+    await internal.close()
+    assert.throws(() => new ValkeyCache({ prefix: 'cache', cache: internal }), { code: 'MEMORIA_CLOSED' })
+  })
+
+  test('implicit caches are owned even when closeCache is false', async t => {
+    mockDriver(t)
+    const close = t.mock.method(MemoryCache.prototype, 'close')
+    const store = await createValkeyCache({ prefix: 'cache', closeCache: false })
+    await store.close()
+    assert.equal(close.mock.callCount(), 1)
+  })
+
+  test('instances sharing an internal cache keep their copies isolated', async t => {
+    const driver = mockDriver(t)
+    const internal = new MemoryCache<Entry<unknown>>()
+    const a = await createValkeyCache({ prefix: 'a', cache: internal })
+    const b = await createValkeyCache({ prefix: 'b', cache: internal })
+    t.after(async () => {
+      await a.close()
+      await b.close()
+      await internal.close()
+    })
+    driver.entries.set('a:v2:entry::{same}', storedEntry('same', 1))
+    driver.entries.set('b:v2:entry::{same}', storedEntry('same', 2))
+    const first = await a.get('same')
+    const second = await b.get('same')
+    assert.equal(first?.value, 1)
+    assert.equal(second?.value, 2)
+    await a.close()
+    const retained = await b.get('same')
+    const internalIds = await internal.list()
+    assert.equal(retained?.value, 2)
+    assert.equal(internalIds.length, 1)
+  })
+
+  test('an invalidation after a backend read prevents its pending internal fill', async t => {
+    const driver = mockDriver(t)
+    const key = 'cache:v2:entry::{a}'
+    driver.entries.set(key, storedEntry('a', 1))
+    let invalidate = true
+    const store = await createValkeyCache({
+      prefix: 'cache',
+      serializer: serialize,
+      deserializer: bytes => {
+        if (invalidate) {
+          invalidate = false
+          // Arrive while the backend read is completing.
+          queueMicrotask(() =>
+            queueMicrotask(() => {
+              driver.subscribers[0].emit('messageBuffer', Buffer.from('__redis__:invalidate'), [Buffer.from(key)])
+            }))
+        }
+        return deserialize(bytes)
+      }
+    })
+    const cache = store
+    t.after(() => cache.close())
+    const first = await cache.get('a')
+    assert.equal(first?.value, 1)
+    driver.entries.set(key, storedEntry('a', 2))
+    const updated = await cache.get('a')
+    assert.equal(updated?.value, 2)
+  })
+
+  test('entries expiring during deserialization are not retained internally', async t => {
+    const driver = mockDriver(t)
+    t.mock.timers.enable({ apis: ['Date'], now: 1000 })
+    const key = 'cache:v2:entry::{a}'
+    driver.entries.set(key, { ...storedEntry('a', 1), expiresAt: 1001 })
+    const store = await createValkeyCache({
+      prefix: 'cache',
+      serializer: serialize,
+      deserializer: bytes => {
+        t.mock.timers.tick(2)
+        return deserialize(bytes)
+      }
+    })
+    const cache = store
+    t.after(() => cache.close())
+    assert.equal(await cache.get('a'), undefined)
+  })
+
+  test('a clock advance between internal and outer deadline checks discards the old copy', async t => {
+    const driver = mockDriver(t)
+    t.mock.timers.enable({ apis: ['Date'], now: 1000 })
+    const key = 'cache:v2:entry::{a}'
+    driver.entries.set(key, { ...storedEntry('a', 1), expiresAt: 1010 })
+    const store = await createValkeyCache({ prefix: 'cache', tracking: 'pubsub' })
+    const cache = store
+    t.after(() => cache.close())
+    const first = await cache.get('a')
+    assert.equal(first?.value, 1)
+    driver.entries.set(key, storedEntry('a', 2))
+    let calls = 0
+    t.mock.method(Date, 'now', () => (++calls === 1 ? 1000 : 2000))
+    const updated = await cache.get('a')
+    assert.equal(updated?.value, 2)
+  })
+
+  test('internal-cache failures other than capacity errors reject the read with their cause', async t => {
+    const driver = mockDriver(t)
+    driver.entries.set('cache:v2:entry::{a}', storedEntry('a', 1))
+    const store = await createValkeyCache({ prefix: 'cache' })
+    const cache = store
+    t.after(() => cache.close())
+    const cause = new Error('internal cache failed')
+    t.mock.method(MemoryCache.prototype, 'set', async () => {
+      throw cause
+    })
+    await assert.rejects(cache.get('a'), { code: 'MEMORIA_STORAGE_ERROR', cause })
+  })
+})
+
+describe('optional-dependency', () => {
+  test('msgpackr is loaded only during connection setup without a custom codec', async t => {
+    mockDriver(t)
+    const cause = new Error('default codec unavailable')
+    let imports = 0
+    const hook = registerHooks({
+      resolve (specifier, context, next) {
+        if (specifier === 'msgpackr') {
+          imports++
+          throw cause
+        }
+        return next(specifier, context)
+      }
+    })
+    t.after(() => hook.deregister())
+    const custom = new ValkeyCache({ prefix: 'custom', serializer: serialize, deserializer: deserialize })
+    const standard = new ValkeyCache({ prefix: 'standard' })
+    assert.equal(imports, 0)
+    await custom.connect()
+    assert.equal(imports, 0)
+    await assert.rejects(standard.connect(), { code: 'MEMORIA_STORAGE_ERROR', cause })
+    assert.equal(imports, 1)
+    await custom.close()
+    await standard.close()
+  })
+
+  for (const [code, expected] of [
+    ['ERR_MODULE_NOT_FOUND', 'MEMORIA_MISSING_DEPENDENCY'],
+    ['ERR_DLOPEN_FAILED', 'MEMORIA_STORAGE_ERROR']
+  ]) {
+    test(`driver load error ${code} is reported as ${expected}`, async t => {
+      const cause = Object.assign(new Error('driver unavailable'), { code })
+      const hook = registerHooks({
+        resolve (specifier, context, next) {
+          if (specifier === 'iovalkey') {
+            throw cause
+          }
+          return next(specifier, context)
+        }
+      })
+      t.after(() => hook.deregister())
+      await assert.rejects(createValkeyCache({ prefix: 'optional' }), { code: expected, cause })
+    })
+  }
+})
+
+describe('public-api', () => {
+  test('the cache factory is public', () => {
+    assert.equal(typeof createValkeyCache, 'function')
+  })
+
+  test('the default codec reads MessagePack plain data and supported built-in types', async t => {
+    const driver = mockDriver(t)
+    const value = {
+      plain: { name: 'Ada' },
+      map: new Map([['a', 1]]),
+      set: new Set([1, 2]),
+      regexp: /hello/i,
+      bytes: Buffer.from('hello'),
+      date: new Date(1000)
+    }
+    driver.entries.set('codec:v2:entry::{a}', storedEntry('a', value))
+    const cache = await createValkeyCache({ prefix: 'codec' })
+    t.after(() => cache.close())
+    const entry = await cache.get('a')
+    assert.deepEqual(entry?.value, value)
+  })
+})
+
+describe('cache API validation', () => {
+  test('custom codec options must both be functions', () => {
+    for (const options of [
+      { serializer: serialize },
+      { deserializer: deserialize },
+      { serializer: {} as never, deserializer: deserialize },
+      { serializer: serialize, deserializer: {} as never }
+    ]) {
+      assert.throws(() => new ValkeyCache({ prefix: 'codec', ...options }), { code: 'MEMORIA_INVALID_OPTIONS' })
+    }
+  })
+
+  test('listing and iterator bounds reject before contacting storage', async t => {
+    mockDriver(t)
+    const cache = await createValkeyCache({ prefix: 'bounds' })
+    t.after(() => cache.close())
+    for (const options of [{ offset: -1 }, { limit: -1 }, { limit: 0.5 }]) {
+      await assert.rejects(cache.listByTags(['tag'], options), { code: 'MEMORIA_INVALID_OPTIONS' })
+      await assert.rejects(cache.children('parent', options), { code: 'MEMORIA_INVALID_OPTIONS' })
+    }
+    for (const options of [{ batchSize: 0 }, { offset: -1 }]) {
+      await assert.rejects(cache.listIterator(options).next(), { code: 'MEMORIA_INVALID_OPTIONS' })
+    }
+  })
+})
+
+describe('subscriptions', () => {
+  test('Valkey close listener rejections emit a fatal unhandled error', async () => {
+    const source = new URL('../src/index.ts', import.meta.url).href
+    const driver = new URL('./driver.ts', import.meta.url).href
+    const script = `
+      import { mock } from 'node:test'
+      import { createValkeyCache } from ${JSON.stringify(source)}
+      import { mockDriver } from ${JSON.stringify(driver)}
+      mockDriver({ mock })
+      const cache = await createValkeyCache({ prefix: 'cache', tracking: 'pubsub' })
+      cache.onClose(async () => { throw new Error('fatal-valkey-listener') })
+      await cache.close()
+    `
+    await assert.rejects(promisify(execFile)(process.execPath, ['--input-type=module', '-e', script]), (
+      error
+    ): boolean => {
+      assert.ok(error instanceof Error)
+      assert.equal(Reflect.get(error, 'code'), 1)
+      assert.match(Reflect.get(error, 'stderr'), /Unhandled 'error' event/)
+      assert.match(Reflect.get(error, 'stderr'), /fatal-valkey-listener/)
+      return true
+    })
+  })
+
+  test('native invalidations discard internal values only for matching entry keys', async t => {
+    const driver = mockDriver(t)
+    const key = 'cache:v2:entry::{user:🍐}'
+    driver.entries.set(key, storedEntry('user:🍐', 1))
+    const store = await createValkeyCache({ prefix: 'cache', tracking: 'native' })
+    const cache = store
+    t.after(() => cache.close())
+    const first = await cache.get('user:🍐')
+    assert.equal(first?.value, 1)
+    driver.entries.set(key, storedEntry('user:🍐', 2))
+    const socket = driver.subscribers[0]
+    socket.emit(
+      'messageBuffer',
+      Buffer.from('__redis__:invalidate'),
+      ['other:v2:entry::{a}', 'cache:v2:entry:children::{a}', 'cache:v2:entry::{}', 'cache:v2:entry::{bad::id}'].map(
+        key => Buffer.from(key)
+      )
+    )
+    const unchanged = await cache.get('user:🍐')
+    assert.equal(unchanged?.value, 1)
+    socket.emit('messageBuffer', Buffer.from('__redis__:invalidate'), [Buffer.from(key)])
+    const updated = await cache.get('user:🍐')
+    assert.equal(updated?.value, 2)
+    driver.entries.set(key, storedEntry('user:🍐', 3))
+    socket.emit('messageBuffer', Buffer.from('__redis__:invalidate'), null)
+    const reset = await cache.get('user:🍐')
+    assert.equal(reset?.value, 3)
+  })
+
+  test('classic publications validate payloads and invalidate internal copies without an external subscription', async t => {
+    const driver = mockDriver(t)
+    const store = await createValkeyCache({ prefix: 'cache', tracking: 'pubsub' })
+    const cache = store
+    t.after(() => cache.close())
+    assert.equal('subscribe' in store, false)
+    driver.entries.set('cache:v2:entry::{a}', storedEntry('a', 1))
+    const first = await cache.get('a')
+    assert.equal(first?.value, 1)
+    driver.entries.set('cache:v2:entry::{a}', storedEntry('a', 2))
+    const socket = driver.subscribers[0]
+    const channel = Buffer.from('cache:v2:events')
+    for (const payload of [null, [Buffer.from('x')], Buffer.from('invalid'), Buffer.from('{}')]) {
+      socket.emit('messageBuffer', channel, payload)
+    }
+    const unchanged = await cache.get('a')
+    assert.equal(unchanged?.value, 1)
+    socket.emit(
+      'messageBuffer',
+      channel,
+      Buffer.from(
+        JSON.stringify({
+          sender: 'peer',
+          event: { type: 'create', id: 'a', source: 'client' }
+        })
+      )
+    )
+    const updated = await cache.get('a')
+    assert.equal(updated?.value, 2)
+  })
+
+  test('subscription recovery invalidates cached values without a private hook', async t => {
+    const driver = mockDriver(t)
+    const key = 'cache:v2:entry::{a}'
+    driver.entries.set(key, storedEntry('a', 1))
+    const store = await createValkeyCache({ prefix: 'cache', tracking: 'pubsub' })
+    const cache = store
+    t.after(() => cache.close())
+    const first = await cache.get('a')
+    assert.equal(first?.value, 1)
+    driver.entries.set(key, storedEntry('a', 2))
+    const socket = driver.subscribers[0]
+    socket.emit('close')
+    socket.emit('ready')
+    await setImmediate()
+    const updated = await cache.get('a')
+    assert.equal(updated?.value, 2)
+  })
+
+  test('subscriber retry delays are bounded even when the primary has no retry policy', async t => {
+    const driver = mockDriver(t)
+    const store = await createValkeyCache({ prefix: 'retry', tracking: 'pubsub' })
+    t.after(() => store.close())
+    const retry = driver.subscribers[0].options.retryStrategy
+    assert.ok(retry)
+    assert.equal(retry(3), 150)
+    assert.equal(retry(100), 2000)
+  })
+
+  for (const tracking of ['native', 'auto'] as const) {
+    test(`${tracking} tracking propagates transport errors instead of falling back`, async t => {
+      mockDriver(t)
+      const cause = new Error('tracking connection failed')
+      t.mock.method(Redis.prototype, 'call', async (command: string, ...args: unknown[]): Promise<unknown> => {
+        if (command === 'COMMAND') return [{}]
+        if (args[0] === 'TRACKING') throw cause
+        return 1
+      })
+      await assert.rejects(createValkeyCache({ prefix: 'tracking-error', tracking }), {
+        code: 'MEMORIA_STORAGE_ERROR',
+        cause
+      })
+    })
+  }
+
+  test('shutdown retains one disconnect error and still closes the command connection', async t => {
+    const driver = mockDriver(t)
+    const store = await createValkeyCache({ prefix: 'one-failure' })
+    const failure = new Error('subscriber cleanup failed')
+    t.mock.method(driver.subscribers[0], 'disconnect', (): never => {
+      throw failure
+    })
+    const disconnected = t.mock.method(driver.clients[0], 'disconnect')
+    await assert.rejects(store.close(), { code: 'MEMORIA_CLOSE_FAILED', cause: failure })
+    assert.equal(disconnected.mock.callCount(), 1)
+  })
+
+  test('denied invalidation channels disable tracking before falling back', async t => {
+    mockDriver(t)
+    const denied = Object.assign(new Error('NOPERM'), { name: 'ReplyError' })
+    const commands = t.mock.method(Redis.prototype, 'call', async (command: string): Promise<unknown> =>
+      command === 'COMMAND' ? [{}] : 1)
+    const channels = t.mock.method(Redis.prototype, 'subscribe', async (channel: string): Promise<number> => {
+      if (channel === '__redis__:invalidate') throw denied
+      return 1
+    })
+    const store = await createValkeyCache({ prefix: 'cache' })
+    t.after(() => store.close())
+    assert.ok(commands.mock.calls.some(call => call.arguments.join(' ') === 'CLIENT TRACKING OFF'))
+    assert.equal(channels.mock.calls.at(-1)?.arguments[0], 'cache:v2:events')
+  })
+
+  for (const message of [
+    'NOPERM this user has no permissions to run the client command',
+    "ERR unknown command 'CLIENT', with args beginning with: 'ID'",
+    "ERR Unknown subcommand 'ID'. Try CLIENT HELP.",
+    "ERR Unknown subcommand 'TRACKING'. Try CLIENT HELP.",
+    "ERR Unknown subcommand or wrong number of arguments for 'TRACKING'. Try CLIENT HELP."
+  ]) {
+    test(`auto tracking falls back for a recognized reply: ${message}`, async t => {
+      mockDriver(t)
+      const cause = Object.assign(new Error(message), { name: 'ReplyError' })
+      t.mock.method(Redis.prototype, 'call', async (command: string): Promise<unknown> => {
+        if (command === 'COMMAND') {
+          return [{}]
+        }
+        throw cause
+      })
+      const channels = t.mock.method(Redis.prototype, 'subscribe', async (): Promise<number> => 1)
+      const store = await createValkeyCache({ prefix: 'fallback' })
+      t.after(() => store.close())
+      assert.deepEqual(
+        channels.mock.calls.map(call => call.arguments[0]),
+        ['fallback:v2:events']
+      )
+    })
+  }
+
+  for (const cause of [
+    Object.assign(new Error('ERR unexpected tracking failure'), { name: 'ReplyError' }),
+    Object.assign(new Error('LOADING the dataset is loading'), { name: 'ReplyError' }),
+    Object.assign(new Error("ERR unknown command 'OTHER'"), { name: 'ReplyError' }),
+    new Error('NOPERM not a server reply'),
+    'tracking failed'
+  ]) {
+    test(`auto tracking propagates an unrecognized setup failure: ${cause}`, async t => {
+      mockDriver(t)
+      t.mock.method(Redis.prototype, 'call', async (command: string): Promise<unknown> => {
+        if (command === 'COMMAND') {
+          return [{}]
+        }
+        throw cause
+      })
+      const channels = t.mock.method(Redis.prototype, 'subscribe')
+      await assert.rejects(createValkeyCache({ prefix: 'unexpected' }), { code: 'MEMORIA_STORAGE_ERROR', cause })
+      assert.equal(channels.mock.callCount(), 0)
+    })
+  }
+
+  test('native tracking rejects even a recognized compatibility reply', async t => {
+    mockDriver(t)
+    const cause = Object.assign(new Error('NOPERM'), { name: 'ReplyError' })
+    t.mock.method(Redis.prototype, 'call', async (command: string): Promise<unknown> => {
+      if (command === 'COMMAND') {
+        return [{}]
+      }
+      throw cause
+    })
+    await assert.rejects(createValkeyCache({ prefix: 'required', tracking: 'native' }), {
+      code: 'MEMORIA_STORAGE_ERROR',
+      cause
+    })
+  })
+
+  test('an unexpected invalidation subscription reply disables tracking but does not fall back', async t => {
+    mockDriver(t)
+    const cause = Object.assign(new Error('ERR unexpected subscription failure'), { name: 'ReplyError' })
+    const commands = t.mock.method(Redis.prototype, 'call', async (command: string): Promise<unknown> =>
+      command === 'COMMAND' ? [{}] : 1)
+    const channels = t.mock.method(Redis.prototype, 'subscribe', async (): Promise<never> => {
+      throw cause
+    })
+    await assert.rejects(createValkeyCache({ prefix: 'unexpected-channel' }), {
+      code: 'MEMORIA_STORAGE_ERROR',
+      cause
+    })
+    assert.ok(commands.mock.calls.some(call => call.arguments.join(' ') === 'CLIENT TRACKING OFF'))
+    assert.deepEqual(
+      channels.mock.calls.map(call => call.arguments[0]),
+      ['__redis__:invalidate']
+    )
+  })
+
+  test('a tracking cleanup reply error rejects setup instead of allowing fallback', async t => {
+    mockDriver(t)
+    const denied = Object.assign(new Error('NOPERM channel access denied'), { name: 'ReplyError' })
+    const cause = Object.assign(new Error('NOPERM tracking cleanup denied'), { name: 'ReplyError' })
+    t.mock.method(Redis.prototype, 'call', async (command: string, ...args: unknown[]): Promise<unknown> => {
+      if (command === 'COMMAND') {
+        return [{}]
+      }
+      if (args[1] === 'OFF') {
+        throw cause
+      }
+      return 1
+    })
+    const channels = t.mock.method(Redis.prototype, 'subscribe', async (): Promise<never> => {
+      throw denied
+    })
+    await assert.rejects(createValkeyCache({ prefix: 'cleanup-error' }), {
+      code: 'MEMORIA_STORAGE_ERROR',
+      message: 'Native tracking could not be disabled.',
+      cause
+    })
+    assert.deepEqual(
+      channels.mock.calls.map(call => call.arguments[0]),
+      ['__redis__:invalidate']
+    )
+  })
+
+  test('native tracking failures and mixed primary support reject setup', async t => {
+    const driver = mockDriver(t, 2)
+    let tracking = 0
+    t.mock.method(Redis.prototype, 'call', async (command: string, ...args: unknown[]): Promise<unknown> => {
+      if (command === 'COMMAND') return [{}]
+      if (args[0] === 'TRACKING' && ++tracking === 2) {
+        throw Object.assign(new Error('NOPERM'), { name: 'ReplyError' })
+      }
+      return 1
+    })
+    await assert.rejects(createValkeyCache({ prefix: 'cache', nodes: [{ host: 'localhost', port: 7001 }] }), {
+      code: 'MEMORIA_STORAGE_ERROR',
+      message: /differs between nodes/
+    })
+    assert.equal(driver.subscribers.length, 2)
+  })
+
+  test('shutdown attempts every connection and retains all disconnect errors', async t => {
+    const driver = mockDriver(t, 2)
+    const store = await createValkeyCache({ prefix: 'cache', nodes: [{ host: 'localhost', port: 7001 }] })
+    const failures = [new Error('first'), new Error('second')]
+    driver.subscribers.forEach((socket, index) => {
+      t.mock.method(socket, 'disconnect', (): never => {
+        throw failures[index]
+      })
+    })
+    const closing = store.close()
+    assert.equal(store.close(), closing)
+    await assert.rejects(closing, error => {
+      assert.ok(error instanceof Error && 'code' in error)
+      assert.equal(error.code, 'MEMORIA_CLOSE_FAILED')
+      assert.ok(error.cause instanceof Error && error.cause.cause instanceof AggregateError)
+      assert.deepEqual(error.cause.cause.errors, failures)
+      return true
+    })
+    assert.equal(store.status, 'closed')
+  })
+})
