@@ -4,6 +4,8 @@ A cache for Node.js that tracks dependencies between entries. When you update or
 
 Use it for data such as user profiles, rendered pages, or computed results that need to be invalidated together. Start with an in-memory cache, share it between worker threads, or use Valkey/Redis across processes.
 
+**Packages:** [Core API and worker threads](packages/memoria/README.md) · [Valkey/Redis API](packages/memoria-valkey/README.md) · [Design](docs/design.md).
+
 ## Install
 
 ```sh
@@ -42,9 +44,13 @@ Use ordinary JavaScript objects, arrays, and primitive values. Do not rely on cu
 
 Pass an optional `schema` implementing [Standard Schema v1](https://standardschema.dev/). TypeScript checks the schema contract and infers the cache's value type. Without a schema, Memoria does not perform runtime value validation.
 
-### Define the schema first
+Memoria depends only on the Standard Schema contract, not on any validator implementation. The libraries below are application examples; install your chosen library in your application.
 
-For example, with Zod:
+The same `schema` option is available on `new MemoryCache<T>()`, `createMemoryCache()`, `createWorkerCache()`, and `createValkeyCache()`.
+
+### Zod
+
+[Zod 4](https://zod.dev/) implements Standard Schema directly:
 
 ```sh
 pnpm add zod
@@ -70,9 +76,15 @@ console.log(entry?.value.name)
 await cache.close()
 ```
 
-`z.infer` derives a TypeScript type from the schema: there is no separate interface to keep in sync. You can also pass `schema` to `new MemoryCache<User>()`, `createMemoryCache()`, `createWorkerCache()`, and `createValkeyCache()`.
+`z.infer` derives a TypeScript type from the schema: there is no separate interface to keep in sync.
 
-Valibot works through the same option:
+### Valibot
+
+[Valibot 1](https://valibot.dev/) also implements Standard Schema directly:
+
+```sh
+pnpm add valibot
+```
 
 ```ts
 import * as v from 'valibot'
@@ -84,15 +96,100 @@ const cache = createCache({ schema: userSchema })
 await cache.close()
 ```
 
-| Library                                                              | Standard Schema integration                                                         | Type from schema                   |
-| -------------------------------------------------------------------- | ----------------------------------------------------------------------------------- | ---------------------------------- |
-| [Zod](https://zod.dev/)                                              | Direct, with a compatible release such as Zod 4.                                    | `z.infer<typeof schema>`           |
-| [Valibot](https://valibot.dev/)                                      | Direct, with a compatible release such as Valibot 1.                                | `v.InferOutput<typeof schema>`     |
-| [ArkType](https://arktype.io/)                                       | Direct, with a compatible release such as ArkType 2.                                | `typeof schema.infer`              |
-| [Effect Schema](https://effect.website/docs/schema/standard-schema/) | Through its Standard Schema adapter.                                                | Use the schema's inferred type.    |
-| [Ajv](https://ajv.js.org/) / JSON Schema                             | Requires an adapter to Standard Schema; a JSON Schema object alone is not accepted. | Depends on the schema and tooling. |
+### TypeBox
 
-Memoria depends on the Standard Schema contract, not on any of these validator implementations. Install your chosen library in your application.
+[TypeBox](https://github.com/sinclairzx81/typebox) does not implement Standard Schema directly. The integration depends on the TypeBox version.
+
+#### TypeBox 0.34 with TypeMap
+
+[`@sinclair/typemap`](https://github.com/sinclairzx81/typemap#compile) provides `Compile()`, whose validator implements Standard Schema. No handwritten adapter is needed:
+
+```ts
+import { Type, type Static } from '@sinclair/typebox'
+import { Compile } from '@sinclair/typemap'
+import { createCache } from '@platformatic/memoria'
+
+const userSchema = Type.Object({
+  name: Type.String(),
+  age: Type.Integer({ minimum: 0 })
+})
+type User = Static<typeof userSchema>
+await using cache = createCache({ schema: Compile(userSchema) })
+await cache.set('user:1', { name: 'Ada', age: 36 })
+```
+
+This is a legacy integration: `@sinclair/typemap` 0.10.1 is deprecated and declares peers for `@sinclair/typebox` 0.34, Zod 3, and Valibot 1. It does not declare support for the newer `typebox` 1.x package. For an existing application on those versions, install the matching packages:
+
+```sh
+pnpm add @sinclair/typebox@^0.34 @sinclair/typemap@0.10.1 zod@^3 valibot@^1
+```
+
+#### TypeBox 1.x
+
+For the newer `typebox` package, compile the schema once and adapt its validator in your application:
+
+```sh
+pnpm add typebox
+```
+
+```ts
+import Type from 'typebox'
+import Compile from 'typebox/compile'
+import { createCache } from '@platformatic/memoria'
+
+const userSchema = Type.Object({
+  name: Type.String(),
+  age: Type.Integer({ minimum: 0 })
+})
+type User = Type.Static<typeof userSchema>
+const validator = Compile(userSchema)
+const schema = {
+  '~standard': {
+    version: 1 as const,
+    vendor: 'typebox',
+    validate (value: unknown) {
+      if (validator.Check(value)) {
+        return { value }
+      }
+
+      return {
+        issues: validator.Errors(value).map(error => ({ message: error.message }))
+      }
+    }
+  }
+}
+
+await using cache = createCache({ schema })
+await cache.set('user:1', { name: 'Ada', age: 36 })
+```
+
+Pass the Standard Schema adapter, not the raw TypeBox schema or compiled validator. This example checks values without transforming them.
+
+### ArkType
+
+[ArkType 2](https://arktype.io/) implements Standard Schema directly. Pass the schema as `schema` and infer its TypeScript value type with `typeof userSchema.infer`.
+
+```sh
+pnpm add arktype
+```
+
+### Effect Schema
+
+[Effect Schema](https://effect.website/docs/schema/standard-schema/) provides a Standard Schema adapter. Pass the adapted schema, not the original Effect schema, to Memoria. Use the schema's inferred TypeScript type and keep its input and output types compatible.
+
+```sh
+pnpm add effect
+```
+
+### Ajv / JSON Schema
+
+[Ajv](https://ajv.js.org/) validates JSON Schema, which does not implement Standard Schema by itself. Compile the JSON Schema in your application and expose validation results through a Standard Schema adapter, returning `{ value }` on success or `{ issues }` on failure.
+
+```sh
+pnpm add ajv
+```
+
+A raw JSON Schema object or Ajv validation function cannot be passed directly as `schema`. Type inference depends on the JSON Schema types and adapter used by the application.
 
 ### Generate a schema from existing TypeScript types
 
@@ -147,7 +244,7 @@ The schema's returned value is stored or returned. Use schemas whose input and o
 | `children(id)`                  | Returns direct child IDs; add `{ recursive: true }` for all descendants.                                                                                   |
 | `close()`                       | Releases the cache's owned resources.                                                                                                                      |
 
-Entries also include their ID, tags, parent IDs, creation and update timestamps, and freshness and expiration deadlines. See the [API reference](docs/reference.md#entries-and-names) for the full entry format.
+Entries also include their ID, tags, parent IDs, creation and update timestamps, and freshness and expiration deadlines. See the [API reference](packages/memoria/README.md#entries-and-names) for the full entry format.
 
 ## Invalidate related data
 
@@ -243,10 +340,12 @@ Results are ordered by last update, oldest first; recursive child listings order
 ## Share a cache
 
 - **In one thread:** use `createCache()` as shown above. No external service is needed.
-- **Between worker threads:** host a shared cache with `createWorkerServer()` and connect with `createWorkerCache()`. See the [worker setup guide](docs/reference.md#workers).
+- **Between worker threads:** host a shared cache with `createWorkerServer()` and connect with `createWorkerCache()`. See the [worker setup guide](packages/memoria/README.md#workers).
 - **Across processes or hosts:** use the [Valkey/Redis cache](packages/memoria-valkey/README.md), which supports Valkey 9+ and Redis 8+ in standalone or cluster mode.
 
 ### Worker threads
+
+Hosting a server uses the thread-level `process.on('workerMessage')` hook behind Node.js `postMessageToThread`. Memoria adds its own listener, routes connection messages by server name, and removes that listener on closure; it does not replace other listeners. Use distinct server names in the same thread, and do not remove all listeners from this shared hook.
 
 Start a server in the thread that owns the cache. Pass its thread ID to the workers after the server is ready:
 
@@ -284,7 +383,7 @@ try {
 
 Workers connected to the same server share entries. Values crossing threads must support structured clone. Closing a worker cache disconnects that client without closing the server's cache.
 
-Thread-ID connections require Node.js 22.22+ on the 22.x line or 24.6+ on the 24.x line. See the [worker reference](docs/reference.md#workers) for supplied message ports and timeout options.
+Thread-ID connections require Node.js 22.22+ on the 22.x line or 24.6+ on the 24.x line. See the [worker reference](packages/memoria/README.md#workers) for supplied message ports and timeout options.
 
 ### Valkey and Redis
 
@@ -365,21 +464,34 @@ try {
 }
 ```
 
-Other common codes include `MEMORIA_INVALID_OPTIONS` for invalid input and `MEMORIA_CLOSED` for operations after shutdown. Backend failures preserve their underlying `cause`. See the [error reference](docs/reference.md#errors) for the complete core list.
+Other common codes include `MEMORIA_INVALID_OPTIONS` for invalid input and `MEMORIA_CLOSED` for operations after shutdown. Backend failures preserve their underlying `cause`. See the [error reference](packages/memoria/README.md#errors) for the complete core list.
+
+## Automatic cleanup
+
+Caches and worker servers support `await using` on runtimes with explicit resource management:
+
+```js
+import { createValkeyCache } from '@platformatic/memoria-valkey'
+
+await using cache = await createValkeyCache({ prefix: 'responses' })
+await cache.set('user:1', { name: 'Ada' })
+```
+
+At scope exit, including when the body throws, `[Symbol.asyncDispose]()` calls and awaits `close()`. It waits for accepted work, releases owned resources, and propagates cleanup errors. Borrowed caches remain open unless `closeCache: true`. Use `await using`, not synchronous `using`; explicit `try`/`finally` with `await close()` remains supported.
 
 ## Things to know
 
 - Replacing an entry replaces its tags and parent dependencies too. Include them again if they should remain.
 - In-memory values are stored by reference. Mutating a returned object changes the cached value; use `set()` when you need dependent entries to be invalidated.
 - IDs must be non-empty. IDs and tags must be well-formed Unicode without `{`, `}`, or `::`; single colons are allowed.
-- Concurrent changes are not isolated, and multi-step operations are not rolled back on failure. See the [API reference](docs/reference.md) for ordering and pagination guarantees.
+- Concurrent changes are not isolated, and multi-step operations are not rolled back on failure. See the [API reference](packages/memoria/README.md) for ordering and pagination guarantees.
 
 ## Documentation
 
-- [API reference](docs/reference.md): methods, options, errors, lifecycle, workers, and custom caches.
+- [Core API reference](packages/memoria/README.md): methods, options, errors, lifecycle, workers, and custom caches.
 - [Valkey/Redis](packages/memoria-valkey/README.md): installation, connections, tracking, and backend limitations.
 - [Design](docs/design.md): dependency semantics and implementation decisions.
-- [Development](docs/development.md): building, testing, and coverage.
+- [Contributing](CONTRIBUTING.md): building, testing, and coverage.
 
 ## Contributing
 
@@ -387,6 +499,6 @@ Issues and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for
 
 ## License
 
-Copyright © 2026 Platformatic.
+Copyright © Platformatic.
 
 Licensed under the [Apache License, Version 2.0](LICENSE.md).

@@ -19,6 +19,15 @@ try {
 
 `createValkeyCache<T>(options)` waits for command and subscription connections and returns a ready `Cache<T>`. If setup fails, it releases the connections and any owned internal cache before rejecting. There is no separate initialization call in the application setup.
 
+The cache supports `await using` for asynchronous cleanup:
+
+```js
+await using cache = await createValkeyCache({ prefix: 'responses' })
+await cache.set('user:1', { name: 'Ada' })
+```
+
+`[Symbol.asyncDispose]()` delegates to `close()` with the same ownership and error behavior. A supplied internal cache is closed only with `closeCache: true`.
+
 Setup requires `COMMAND INFO HSETEX` to succeed on every primary and confirm support for `HSETEX`. ACLs must permit this capability check even when `HSETEX` itself is allowed. All probe errors, including `NOPERM`, reject setup with `MEMORIA_STORAGE_ERROR` and retain the original cause; the tracking mode does not bypass this check.
 
 `ValkeyCache` implements `Cache` without extending the in-memory cache. By default it creates and owns an in-memory cache for recently accessed entries. Valkey remains authoritative for dependency traversal, listings, and expiration bounds.
@@ -97,7 +106,7 @@ await cache.close()
 
 ## Cache options
 
-The optional `schema` option implements Standard Schema v1 for entry values. It validates writes, decoded values, internal hits, and value-bearing listings and iterators. See the [schema guide](../../README.md#validate-cached-values) for supported validators, `z.infer`, and generating schemas from TypeScript types.
+The optional `schema` implements Standard Schema v1 for entry values. It validates writes, decoded values, internal hits, and value-bearing listings and iterators. See the [schema guide](../../README.md#validate-cached-values) for application examples using Zod and a TypeBox adapter, type inference, and generating schemas from TypeScript types.
 
 | Option                 | Type and default               | Meaning                                                                                                                              |
 | ---------------------- | ------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------ |
@@ -130,7 +139,7 @@ const cache = await createValkeyCache<string>({
 })
 ```
 
-The cache exposes the full [core API](../../docs/reference.md#cache-api), including lists with `offset` and `limit`, and asynchronous iterators with `batchSize`. No wrapper is needed.
+The cache exposes the full [core API](../memoria/README.md#cache-api), including lists with `offset` and `limit`, and asynchronous iterators with `batchSize`. No wrapper is needed.
 
 ## Tracking and invalidation
 
@@ -183,7 +192,7 @@ Use `error.code` and inspect `cause` for the underlying failure:
 | `MEMORIA_CLOSED`               | An operation was requested during or after closure.                                               |
 | `MEMORIA_CLOSE_FAILED`         | Cleanup failed; inspect the retained cause.                                                       |
 
-Worker transport errors are documented in the [core API reference](../../docs/reference.md#errors).
+Worker transport errors are documented in the [core API reference](../memoria/README.md#errors).
 
 ## Development
 

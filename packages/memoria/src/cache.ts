@@ -257,6 +257,10 @@ export class MemoryCache<T = unknown> implements Cache<T> {
     }
   }
 
+  [Symbol.asyncDispose] (): Promise<void> {
+    return this.close()
+  }
+
   close (): Promise<void> {
     if (!this.#closePromise) {
       this.#lifecycleStatus = 'closing'

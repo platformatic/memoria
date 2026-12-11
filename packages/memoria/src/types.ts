@@ -183,6 +183,7 @@ export interface Cache<T = unknown> {
 
   onClose (listener: CloseListener): Unsubscribe
   close (): Promise<void>
+  [Symbol.asyncDispose] (): Promise<void>
 }
 
 export interface Server {
@@ -190,6 +191,7 @@ export interface Server {
   readonly status: LifecycleStatus
 
   close (): Promise<void>
+  [Symbol.asyncDispose] (): Promise<void>
 }
 
 export interface CacheOptions<T = unknown> {

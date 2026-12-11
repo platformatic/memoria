@@ -20,6 +20,35 @@ import { promisify } from 'node:util'
 import { registerHooks } from 'node:module'
 
 describe('server', () => {
+  for (const closeCache of [false, true]) {
+    test(`await using disposes a server and client and respects ownership (owned: ${closeCache})`, async () => {
+      await using store = new MemoryCache()
+      let disposedServer: WorkerServer
+      let disposedClient: WorkerCache
+      const before = process.listenerCount('workerMessage')
+      {
+        await using server = new WorkerServer({ cache: store, closeCache, name: 'disposal' })
+        disposedServer = server
+        {
+          const port = attachPort('disposal')
+          await using client = new WorkerCache({ messagePort: port })
+          await client.connect()
+          disposedClient = client
+          await client.set('value', 1)
+        }
+
+        assert.equal(disposedClient.status, 'closed')
+        assert.equal(store.status, 'ready')
+        assert.equal(disposedClient[Symbol.asyncDispose](), disposedClient.close())
+      }
+
+      assert.equal(disposedServer.status, 'closed')
+      assert.equal(store.status, closeCache ? 'closed' : 'ready')
+      assert.equal(process.listenerCount('workerMessage'), before)
+      assert.equal(disposedServer[Symbol.asyncDispose](), disposedServer.close())
+    })
+  }
+
   test('a server factory returns a ready server and closes its default cache once', async t => {
     const closeCache = t.mock.method(MemoryCache.prototype, 'close')
     const server = await createWorkerServer()

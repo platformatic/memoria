@@ -2,7 +2,7 @@
 
 Memoria is a dependency-aware cache for Node.js. Rewriting or deleting a parent invalidates its descendants. Existing parents bound a child's expiration.
 
-The [API reference](reference.md) documents the application API. Backend-specific storage behavior belongs to the [Valkey design](../packages/memoria-valkey/DESIGN.md).
+The [API reference](../packages/memoria/README.md) documents the application API. Backend-specific storage behavior belongs to the [Valkey design](../packages/memoria-valkey/DESIGN.md).
 
 ## Public contracts
 
@@ -35,6 +35,8 @@ Cache options accept an optional Standard Schema v1 validator for values. Valida
 Connection-bearing factories wait for readiness and release acquired resources on setup failure. Direct constructors are lower-level APIs and may require `connect()`.
 
 Closing changes status from `ready` to `closing` before accepting more work, drains accepted operations, releases resources, and finishes at `closed`. Repeated `close()` calls return the same promise. Public methods use explicit `try/finally` blocks to retire accepted operations on success or failure.
+
+All caches and worker servers implement `[Symbol.asyncDispose]()` by delegating to `close()`. `await using` therefore preserves the same draining, ownership, idempotency, and error semantics as explicit shutdown.
 
 A server owns a cache it creates internally. A supplied cache is borrowed unless `closeCache: true` transfers responsibility:
 

@@ -16,6 +16,7 @@ export function validateSchema<T> (schema: StandardSchemaV1<T, T> | undefined): 
 
 export async function validateValue<T> (schema: StandardSchemaV1<T, T>, value: T): Promise<T> {
   let result: StandardSchemaV1.Result<T>
+
   try {
     result = await schema['~standard'].validate(value)
   } catch (cause) {
@@ -29,5 +30,6 @@ export async function validateValue<T> (schema: StandardSchemaV1<T, T>, value: T
       result.issues
     )
   }
+
   return result.value
 }

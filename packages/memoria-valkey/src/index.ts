@@ -323,6 +323,10 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
     }
   }
 
+  [Symbol.asyncDispose] (): Promise<void> {
+    return this.close()
+  }
+
   close (): Promise<void> {
     if (!this.#closePromise) {
       this.#status = 'closing'

@@ -19,6 +19,61 @@ import { isValidName } from '../src/validators.ts'
 import { setImmediate } from 'node:timers/promises'
 
 describe('cache', () => {
+  test('await using closes memory caches on normal and exceptional scope exit', async () => {
+    let disposed: Cache
+    {
+      await using cache = createCache()
+      disposed = cache
+      await cache.set('value', 1)
+    }
+
+    assert.equal(disposed.status, 'closed')
+    assert.equal(disposed[Symbol.asyncDispose](), disposed.close())
+    const cause = new Error('scope failed')
+    await assert.rejects(async () => {
+      await using cache = createCache()
+      disposed = cache
+      throw cause
+    }, cause)
+    assert.equal(disposed.status, 'closed')
+  })
+
+  test('asynchronous disposal drains accepted work and propagates cleanup errors', async t => {
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const cache = createCache({
+      schema: {
+        '~standard': {
+          version: 1,
+          vendor: 'test',
+          validate: async () => {
+            started.resolve()
+            await release.promise
+            return { value: 1 }
+          }
+        }
+      }
+    })
+    const pending = cache.set('value', 1)
+    await started.promise
+    const disposal = cache[Symbol.asyncDispose]()
+    assert.equal(disposal, cache.close())
+    assert.equal(cache.status, 'closing')
+    release.resolve()
+    await pending
+    await disposal
+    assert.equal(cache.status, 'closed')
+
+    const cause = new Error('cleanup failed')
+    const failing = createCache()
+    failing.onClose(() => {
+      throw cause
+    })
+    await assert.rejects(failing[Symbol.asyncDispose](), cause)
+    assert.equal(failing.status, 'closed')
+    t.after(() => failing.close().catch(() => {}))
+  })
+
   async function openCache (t: TestContext, mode: string): Promise<Cache<number>> {
     if (mode === 'local') {
       const cache = new MemoryCache<number>()

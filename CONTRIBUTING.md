@@ -46,7 +46,7 @@ pnpm build
 pnpm --filter @platformatic/memoria test
 ```
 
-These tests include real worker threads, graceful shutdown, and abrupt worker termination.
+These tests include real hosting workers, graceful shutdown, abrupt worker termination, and a runtime shim without `postMessageToThread`.
 
 ### Valkey integration tests
 
@@ -143,7 +143,7 @@ check out [this guide](https://github.com/src-d/guide/blob/master/developer-comm
 ## Documentation and help
 
 - [README](README.md): installation and usage examples.
-- [API reference](docs/reference.md): methods, lifecycle, workers, and cache contracts.
+- [API reference](packages/memoria/README.md): methods, lifecycle, workers, and cache contracts.
 - [Design](docs/design.md): dependency semantics and implementation decisions.
 - [Valkey/Redis cache](packages/memoria-valkey/README.md): backend configuration and limitations.
 - [GitHub issues](https://github.com/platformatic/memoria/issues): bug reports and questions.

@@ -71,6 +71,10 @@ export class WorkerServer<T = unknown> implements Server {
     return this.#status
   }
 
+  [Symbol.asyncDispose] (): Promise<void> {
+    return this.close()
+  }
+
   close (): Promise<void> {
     if (!this.#closePromise) {
       this.#status = 'closing'
@@ -444,6 +448,10 @@ export class WorkerCache<T = unknown> implements Cache<T> {
     return (): void => {
       this.#events.off('close', listener)
     }
+  }
+
+  [Symbol.asyncDispose] (): Promise<void> {
+    return this.close()
   }
 
   close (): Promise<void> {

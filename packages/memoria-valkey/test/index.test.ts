@@ -1,7 +1,14 @@
 import { Cluster, Redis } from 'iovalkey'
 import assert from 'node:assert/strict'
 import { test, describe } from 'node:test'
-import { MemoryCache, Protocol, createWorkerCache, createWorkerServer, type Entry } from '@platformatic/memoria'
+import {
+  MemoryCache,
+  Protocol,
+  createWorkerCache,
+  createWorkerServer,
+  type Entry,
+  type Cache
+} from '@platformatic/memoria'
 import { createValkeyCache, ValkeyCache } from '../src/index.ts'
 import { setImmediate } from 'node:timers/promises'
 import { mockDriver, storedEntry } from './driver.ts'
@@ -73,6 +80,28 @@ describe('schema validation', () => {
 })
 
 describe('lifecycle', () => {
+  for (const closeCache of [false, true]) {
+    test(`await using closes Valkey connections and respects cache ownership (owned: ${closeCache})`, async t => {
+      const driver = mockDriver(t)
+      const internal = new MemoryCache<Entry<number>>()
+      t.after(() => internal.close())
+      const closeInternal = t.mock.method(internal, 'close')
+      let disposed: Cache<number>
+      {
+        await using cache = await createValkeyCache<number>({ prefix: 'dispose', cache: internal, closeCache })
+        disposed = cache
+        driver.entries.set('dispose:v2:entry::{a}', storedEntry('a', 1))
+        const entry = await cache.get('a')
+        assert.equal(entry?.value, 1)
+      }
+
+      assert.equal(disposed.status, 'closed')
+      assert.equal(internal.status, closeCache ? 'closed' : 'ready')
+      assert.equal(closeInternal.mock.callCount(), closeCache ? 1 : 0)
+      assert.equal(disposed[Symbol.asyncDispose](), disposed.close())
+    })
+  }
+
   test('unsupported commands and ended connections reject factory setup', async t => {
     mockDriver(t)
     const probe = t.mock.method(Redis.prototype, 'call', async () => [null])

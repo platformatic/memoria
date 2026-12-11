@@ -4,7 +4,6 @@ import { MessageChannel } from 'node:worker_threads'
 import { setImmediate } from 'node:timers/promises'
 import { once } from 'node:events'
 import type { StandardSchemaV1 } from '@standard-schema/spec'
-import { z } from 'zod'
 import {
   createCache,
   createMemoryCache,
@@ -15,8 +14,33 @@ import {
 } from '../src/index.ts'
 import { validateSchema, validateValue } from '../src/schema.ts'
 
-const userSchema = z.object({ name: z.string(), age: z.number().int().nonnegative() })
-type User = z.infer<typeof userSchema>
+interface User {
+  name: string
+  age: number
+}
+
+const userSchema: StandardSchemaV1<User, User> = {
+  '~standard': {
+    version: 1,
+    vendor: 'test',
+    validate (value: unknown) {
+      if (
+        typeof value === 'object' &&
+        value !== null &&
+        'name' in value &&
+        typeof value.name === 'string' &&
+        'age' in value &&
+        typeof value.age === 'number' &&
+        Number.isInteger(value.age) &&
+        value.age >= 0
+      ) {
+        return { value: value as User }
+      }
+
+      return { issues: [{ message: 'A user with a name and a non-negative integer age is required.' }] }
+    }
+  }
+}
 
 interface Fixture {
   cache: Cache<User>
@@ -51,12 +75,19 @@ async function fixture (
 test('schema configuration requires the Standard Schema v1 contract', () => {
   validateSchema(undefined)
   validateSchema(userSchema)
+  validateSchema(Object.assign(() => {}, { '~standard': userSchema['~standard'] }))
   for (const schema of [
     null,
+    false,
+    1,
+    'schema',
+    () => {},
     {},
+    { '~standard': null },
     { '~standard': { version: 2, vendor: 'test', validate: () => ({ value: 1 }) } },
     { '~standard': { version: 1, validate: () => ({ value: 1 }) } },
-    { '~standard': { version: 1, vendor: 'test' } }
+    { '~standard': { version: 1, vendor: 'test' } },
+    { Check: () => true, Errors: () => [] }
   ]) {
     assert.throws(() => createCache({ schema: schema as never }), { code: 'MEMORIA_INVALID_OPTIONS' })
   }
@@ -81,7 +112,7 @@ test('validator exceptions and reported issues retain their causes', async () =>
   })
 })
 
-test('the cache type is inferred from a Zod schema', async () => {
+test('the cache type is inferred from a Standard Schema', async () => {
   const cache = createCache({ schema: userSchema })
   await cache.set('ada', { name: 'Ada', age: 36 })
   const entry = await cache.get('ada')
@@ -168,13 +199,12 @@ for (const mode of ['memory', 'worker-client', 'worker-host']) {
   })
 
   test(`${mode}: reads, listings, and iterators validate every returned value`, async t => {
-    // Keep references so a mutation can simulate data that no longer matches the schema.
-    const schema = z.custom<User>(value => userSchema.safeParse(value).success)
-    const { cache, backing } = await fixture(t, mode, schema)
+    const { cache, backing } = await fixture(t, mode)
     await cache.set('parent', { name: 'Ada', age: 36 })
     await cache.set('child', { name: 'Grace', age: 40 }, { parentIds: ['parent'], tags: ['users'] })
     const stored = await backing.get('child')
     assert.ok(stored)
+    // The test schema preserves references so mutation can simulate invalid stored data.
     stored.value.age = -1
 
     await assert.rejects(cache.get('child'), { code: 'MEMORIA_VALIDATION_FAILED' })
@@ -226,7 +256,20 @@ for (const mode of ['memory', 'worker-client', 'worker-host']) {
   })
 
   test(`${mode}: compatible transformations are used on writes and reads`, async t => {
-    const schema = userSchema.transform(value => ({ ...value, name: value.name.trim() }))
+    const schema: StandardSchemaV1<User, User> = {
+      '~standard': {
+        version: 1,
+        vendor: 'test',
+        validate: async value => {
+          const result = await userSchema['~standard'].validate(value)
+          if (result.issues) {
+            return result
+          }
+
+          return { value: { ...result.value, name: result.value.name.trim() } }
+        }
+      }
+    }
     const { cache } = await fixture(t, mode, schema)
     await cache.set('ada', { name: ' Ada ', age: 36 }, { tags: ['users'] })
     const entry = await cache.get('ada')
