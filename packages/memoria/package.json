@@ -1,6 +1,6 @@
 {
   "name": "@platformatic/memoria",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "type": "module",
   "description": "A dependency-aware cache for Node.js and worker threads",
   "repository": {
