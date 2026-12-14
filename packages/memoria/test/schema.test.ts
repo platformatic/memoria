@@ -154,6 +154,35 @@ test('a disconnect during worker input validation cannot send a late write', asy
   assert.equal(send.mock.callCount(), 0)
 })
 
+test('a reply received before disconnect is validated only once', async t => {
+  const started = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const validate = t.mock.fn(async (value: unknown) => {
+    started.resolve()
+    await release.promise
+    return userSchema['~standard'].validate(value)
+  })
+  const { port1, port2 } = new MessageChannel()
+  port2.postMessage({ type: Protocol.READY })
+  await using cache = await createWorkerCache<User>({
+    messagePort: port1,
+    schema: { '~standard': { version: 1, vendor: 'test', validate } }
+  })
+  const request = once(port2, 'message')
+  const pending = cache.get('ada')
+  const [message] = await request
+  const reply = { type: Protocol.RESPONSE, id: message.id, result: { value: { name: 'Ada', age: 36 } } }
+  port2.postMessage(reply)
+  await started.promise
+  const disconnected = once(port1, 'close')
+  port2.postMessage(reply)
+  port2.close()
+  await disconnected
+  release.resolve()
+  assert.deepEqual(await pending, reply.result)
+  assert.equal(validate.mock.callCount(), 1)
+})
+
 test('worker shutdown also drains asynchronous validation of received values', async t => {
   const started = Promise.withResolvers<void>()
   const release = Promise.withResolvers<void>()

@@ -79,6 +79,253 @@ describe('schema validation', () => {
   })
 })
 
+describe('command reconnection', { timeout: 5000 }, () => {
+  test('a replacement interrupted during deletion never starts the write', async t => {
+    const driver = mockDriver(t)
+    driver.entries.set('replace:v2:entry::{a}', storedEntry('a', 1))
+    await using cache = await createValkeyCache({ prefix: 'replace', reconnectInterval: 0 })
+    const started = Promise.withResolvers<void>()
+    const children = Promise.withResolvers<Record<string, string>>()
+    t.mock.method(driver.clients[0], 'hgetall', () => {
+      started.resolve()
+      return children.promise
+    })
+    const pipeline = t.mock.method(Redis.prototype, 'pipeline')
+    const restored = Promise.withResolvers<void>()
+    cache.onReconnect(restored.resolve)
+    const pending = assert.rejects(cache.set('a', 2), { code: 'MEMORIA_DISCONNECTED' })
+    await started.promise
+    driver.clients[0].emit('close')
+    await restored.promise
+
+    // Even a late successful reply must not resume deletion on the new client.
+    children.resolve({})
+    await pending
+    assert.equal(driver.reads.length, 1)
+    assert.equal(pipeline.mock.callCount(), 0)
+  })
+
+  test('immediate close prevents a pending connection from opening sockets', async t => {
+    const driver = mockDriver(t)
+    const cache = new ValkeyCache({ prefix: 'cancel' })
+    const connecting = assert.rejects(cache.connect(), { code: 'MEMORIA_CLOSED' })
+    await Promise.all([connecting, cache.close()])
+    assert.equal(driver.clients.length, 0)
+  })
+
+  test('connection loss during shutdown interrupts a pending command without reconnecting', async t => {
+    const driver = mockDriver(t)
+    const cache = await createValkeyCache({ prefix: 'drain' })
+    const started = Promise.withResolvers<void>()
+    const reply = Promise.withResolvers<null[]>()
+    t.mock.method(driver.clients[0], 'hmgetBuffer', () => {
+      started.resolve()
+      return reply.promise
+    })
+    const pending = assert.rejects(cache.get('pending'), { code: 'MEMORIA_DISCONNECTED' })
+    await started.promise
+    const closing = cache.close()
+    driver.clients[0].emit('close')
+    reply.reject(new Error('Connection is closed.'))
+    await Promise.all([pending, closing])
+    assert.equal(cache.status, 'closed')
+    assert.equal(driver.clients.length, 1)
+  })
+
+  test('disabling retries preserves the disconnect error even when subscriber cleanup fails', async t => {
+    const driver = mockDriver(t)
+    const cache = await createValkeyCache({ prefix: 'disabled', reconnectAttempts: 0 })
+    const failure = new Error('Subscriber cleanup failed.')
+    const warning = t.mock.method(process, 'emitWarning', (): void => {})
+    t.mock.method(driver.subscribers[0], 'disconnect', (): never => {
+      throw failure
+    })
+    const closed = Promise.withResolvers<Error | undefined>()
+    cache.onClose(closed.resolve)
+    driver.clients[0].emit('close')
+    const error = await closed.promise
+    assert.ok(error && 'code' in error)
+    assert.equal(error.code, 'MEMORIA_DISCONNECTED')
+    assert.equal(warning.mock.calls[0].arguments[0], failure)
+    assert.equal(driver.clients.length, 1)
+  })
+
+  test('closing from the backoff callback cancels recovery', async t => {
+    const driver = mockDriver(t)
+    const cache = await createValkeyCache({
+      prefix: 'cancel',
+      reconnectInterval: (): number => {
+        cache.close()
+        return 0
+      }
+    })
+    driver.clients[0].emit('close')
+    await cache.close()
+    assert.equal(cache.status, 'closed')
+    assert.equal(driver.clients.length, 1)
+  })
+
+  test('a validation completed after reconnection never sends the old write', async t => {
+    const driver = mockDriver(t)
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<void>()
+    const cache = await createValkeyCache({
+      prefix: 'retry',
+      reconnectAttempts: Infinity,
+      reconnectInterval: 0,
+      schema: {
+        '~standard': {
+          version: 1,
+          vendor: 'test',
+          async validate (value: unknown) {
+            started.resolve()
+            await release.promise
+            return { value }
+          }
+        }
+      }
+    })
+    t.after(() => cache.close())
+    const removed = t.mock.fn()
+    cache.onDisconnect(removed)()
+    cache.onReconnect(removed)()
+    const lost = t.mock.fn()
+    cache.onDisconnect(lost)
+    const pending = assert.rejects(cache.set('old', 1), { code: 'MEMORIA_DISCONNECTED' })
+    await started.promise
+    driver.clients[0].emit('close')
+    assert.equal(cache.status, 'reconnecting')
+    assert.equal(lost.mock.calls[0].arguments[0].code, 'MEMORIA_DISCONNECTED')
+    const restored = Promise.withResolvers<void>()
+    cache.onReconnect(restored.resolve)
+    await assert.rejects(cache.get('old'), { code: 'MEMORIA_DISCONNECTED' })
+    await assert.rejects(cache.connect(), { code: 'MEMORIA_DISCONNECTED' })
+    await restored.promise
+    release.resolve()
+    await pending
+    assert.deepEqual(driver.reads, [])
+    assert.equal(cache.status, 'ready')
+    assert.equal(lost.mock.callCount(), 1)
+    assert.equal(removed.mock.callCount(), 0)
+    assert.equal(driver.clients.length, 2)
+    assert.equal(driver.subscribers.length, 2)
+    assert.equal(driver.clients[1].options.enableOfflineQueue, false)
+    assert.equal(driver.clients[1].options.autoResendUnfulfilledCommands, false)
+  })
+
+  test('recovery clears copies, waits for subscriptions and resets backoff after success', async t => {
+    const driver = mockDriver(t)
+    const key = 'retry:v2:entry::{a}'
+    const attempts: number[] = []
+    const cache = await createValkeyCache({
+      prefix: 'retry',
+      reconnectAttempts: 2,
+      reconnectInterval: attempt => {
+        attempts.push(attempt)
+        return 0
+      }
+    })
+    t.after(() => cache.close())
+    driver.entries.set(key, storedEntry('a', 1))
+    const first = await cache.get('a')
+    assert.equal(first?.value, 1)
+    driver.entries.set(key, storedEntry('a', 2))
+    t.mock.method(Redis.prototype, 'call', async () => [null], { times: 1 })
+    const started = Promise.withResolvers<void>()
+    const release = Promise.withResolvers<number>()
+    t.mock.method(Redis.prototype, 'subscribe', () => {
+      started.resolve()
+      return release.promise
+    })
+    const restored = Promise.withResolvers<void>()
+    cache.onReconnect(restored.resolve)
+    driver.clients[0].emit('end')
+    await started.promise
+    await assert.rejects(cache.get('a'), { code: 'MEMORIA_DISCONNECTED' })
+    release.resolve(1)
+    await restored.promise
+    const fresh = await cache.get('a')
+    assert.equal(fresh?.value, 2)
+    const again = Promise.withResolvers<void>()
+    cache.onReconnect(again.resolve)
+    driver.clients[2].emit('close')
+    await again.promise
+    assert.deepEqual(attempts, [1, 2, 1])
+  })
+
+  test('a lost cluster primary rebuilds every subscription', async t => {
+    const driver = mockDriver(t, 2)
+    await using cache = await createValkeyCache({ prefix: 'cluster', nodes: ['localhost'], reconnectInterval: 0 })
+    const cluster = driver.clusters[0]
+    assert.equal(cluster.options.clusterRetryStrategy!(1), null)
+    assert.equal(cluster.options.retryDelayOnFailover, 0)
+    cluster.emit('-node', new Redis({ lazyConnect: true }))
+    assert.equal(cache.status, 'ready')
+    const restored = Promise.withResolvers<void>()
+    cache.onReconnect(restored.resolve)
+
+    // A nested disconnect would clear the pool before the second removal.
+    const pool = new Set(driver.nodes)
+    const disconnect = t.mock.method(cluster, 'disconnect', () => pool.clear())
+    for (const node of driver.nodes) {
+      assert.ok(pool.delete(node))
+      cluster.emit('-node', node)
+      assert.equal(cache.status, 'reconnecting')
+      assert.equal(disconnect.mock.callCount(), 0)
+    }
+    cluster.emit('refresh')
+
+    await restored.promise
+    assert.equal(disconnect.mock.callCount(), 1)
+    assert.equal(driver.clusters.length, 2)
+    assert.equal(driver.subscribers.length, 4)
+    assert.equal(cache.status, 'ready')
+  })
+
+  test('exhaustion closes permanently with the last failure', async t => {
+    const driver = mockDriver(t)
+    const cache = await createValkeyCache({ prefix: 'retry', reconnectAttempts: 1, reconnectInterval: 0 })
+    const closed = Promise.withResolvers<Error | undefined>()
+    cache.onClose(closed.resolve)
+    t.mock.method(Redis.prototype, 'call', async () => [null])
+    driver.clients[0].emit('close')
+    const error = await closed.promise
+    assert.ok(error && 'code' in error)
+    assert.equal(error.code, 'MEMORIA_STORAGE_ERROR')
+    assert.equal(driver.clients.length, 2)
+    await assert.rejects(cache.get('a'), { code: 'MEMORIA_CLOSED' })
+  })
+
+  test('close interrupts a reconnect in progress', async t => {
+    const driver = mockDriver(t)
+    const cache = await createValkeyCache({ prefix: 'retry', reconnectInterval: 0 })
+    const started = Promise.withResolvers<void>()
+    t.mock.method(Redis.prototype, 'connect', () => {
+      started.resolve()
+      return new Promise<void>(() => {})
+    })
+    driver.clients[0].emit('close')
+    await started.promise
+    await cache.close()
+    assert.equal(cache.status, 'closed')
+  })
+
+  test('invalid delays stop retries and reject invalid configuration', async t => {
+    const driver = mockDriver(t)
+    assert.throws(() => new ValkeyCache({ prefix: 'retry', reconnectInterval: -1 }), {
+      code: 'MEMORIA_INVALID_OPTIONS'
+    })
+    const cache = await createValkeyCache({ prefix: 'retry', reconnectInterval: () => -1 })
+    const closed = Promise.withResolvers<Error | undefined>()
+    cache.onClose(closed.resolve)
+    driver.clients[0].emit('close')
+    const error = await closed.promise
+    assert.ok(error && 'code' in error)
+    assert.equal(error.code, 'MEMORIA_INVALID_OPTIONS')
+    assert.equal(driver.clients.length, 1)
+  })
+})
+
 describe('lifecycle', () => {
   for (const closeCache of [false, true]) {
     test(`await using closes Valkey connections and respects cache ownership (owned: ${closeCache})`, async t => {

@@ -17,12 +17,14 @@ import type {
   ChildrenOptions,
   CloseListener,
   ConnectRequest,
+  DisconnectListener,
   Entry,
   GetOptions,
   IteratorOptions,
   LifecycleStatus,
   ListItem,
   Operation,
+  ReconnectListener,
   Response,
   SerializedMessage,
   Server,
@@ -268,13 +270,24 @@ export class WorkerServer<T = unknown> implements Server {
   }
 }
 
+function validateInterval (delay: number): void {
+  if (!Number.isInteger(delay) || delay < 0 || delay > 2147483647) {
+    throw new MemoriaError(
+      'The reconnect interval must be an integer between 0 and 2147483647 milliseconds.',
+      'MEMORIA_INVALID_OPTIONS'
+    )
+  }
+}
+
 export class WorkerCache<T = unknown> implements Cache<T> {
   #id: string
   #options: WorkerCacheOptions<T>
-  #port: MessagePort
+  #port?: MessagePort
   #channel?: MessageChannel
+  #retryTimer?: NodeJS.Timeout
   #status: LifecycleStatus
   #connected: boolean
+  #connecting?: Promise<void>
   #ready?: PromiseWithResolvers<void>
   #closePromise?: Promise<void>
   #closeError?: Error
@@ -293,11 +306,17 @@ export class WorkerCache<T = unknown> implements Cache<T> {
     if (options.name !== undefined && options.threadId === undefined) {
       throw new MemoriaError('The name option requires threadId.', 'MEMORIA_INVALID_OPTIONS')
     }
-    for (const key of ['threadId', 'connectTimeout', 'requestTimeout'] as const) {
+    for (const key of ['threadId', 'connectTimeout', 'requestTimeout', 'reconnectAttempts'] as const) {
       const value = options[key]
-      if (value !== undefined && (!Number.isSafeInteger(value) || value < 0)) {
+      if ((key === 'threadId' && typeof value === 'function') || (key === 'reconnectAttempts' && value === Infinity)) {
+        continue
+      }
+      if (value !== undefined && (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0)) {
         throw new MemoriaError(`The value of ${key} must be a non-negative safe integer.`, 'MEMORIA_INVALID_OPTIONS')
       }
+    }
+    if (typeof options.reconnectInterval !== 'function') {
+      validateInterval(options.reconnectInterval ?? 1000)
     }
 
     this.#id = randomUUID()
@@ -310,8 +329,9 @@ export class WorkerCache<T = unknown> implements Cache<T> {
     this.#sequence = 0
     this.#onMessage = this.#handleMessage.bind(this)
     this.#onClose = this.#handleClose.bind(this)
-    this.#channel = options.messagePort ? undefined : new MessageChannel()
-    this.#port = options.messagePort ?? this.#channel!.port1
+    if (options.messagePort instanceof MessagePort) {
+      this.#port = options.messagePort
+    }
   }
 
   get id (): string {
@@ -402,7 +422,7 @@ export class WorkerCache<T = unknown> implements Cache<T> {
     pending.promise.catch((): void => {})
     const request = Promise.withResolvers<void>()
     this.#requests.add(request.promise)
-    this.#port.ref()
+    this.#port!.ref()
 
     try {
       if (operation.type === Protocol.SET && this.#options.schema) {
@@ -442,11 +462,25 @@ export class WorkerCache<T = unknown> implements Cache<T> {
     }
   }
 
+  onDisconnect (listener: DisconnectListener): Unsubscribe {
+    return this.#listen('disconnect', listener)
+  }
+
+  onReconnect (listener: ReconnectListener): Unsubscribe {
+    return this.#listen('reconnect', listener)
+  }
+
   onClose (listener: CloseListener): Unsubscribe {
-    this.#assertReady()
-    this.#events.on('close', listener)
+    return this.#listen('close', listener)
+  }
+
+  #listen (event: string, listener: CloseListener | DisconnectListener | ReconnectListener): Unsubscribe {
+    if (this.#status !== 'reconnecting') {
+      this.#assertReady()
+    }
+    this.#events.on(event, listener)
     return (): void => {
-      this.#events.off('close', listener)
+      this.#events.off(event, listener)
     }
   }
 
@@ -476,10 +510,21 @@ export class WorkerCache<T = unknown> implements Cache<T> {
   }
 
   async connect (): Promise<void> {
-    if (this.#channel && !postMessageToThread) {
+    if (this.#status !== 'ready' || this.#connected) {
+      this.#assertReady()
+      return
+    }
+    if (this.#options.threadId !== undefined && !postMessageToThread) {
       throw new MemoriaError('The function postMessageToThread is unavailable.', 'MEMORIA_CONNECT_FAILED')
     }
 
+    this.#connecting ??= this.#handshake().finally((): void => {
+      this.#connecting = undefined
+    })
+    return this.#connecting
+  }
+
+  async #handshake (): Promise<void> {
     const ready = Promise.withResolvers<void>()
     this.#ready = ready
     const timeout = this.#options.connectTimeout ?? 5000
@@ -489,25 +534,15 @@ export class WorkerCache<T = unknown> implements Cache<T> {
     )
 
     try {
-      this.#port.on('message', this.#onMessage)
-      this.#port.once('close', this.#onClose)
-      if (this.#channel) {
-        postMessageToThread(
-          this.#options.threadId!,
-          { type: Protocol.CONNECT, name: this.#options.name ?? 'default', port: this.#channel.port2 },
-          [this.#channel.port2],
-          timeout
-        ).catch(ready.reject)
-      }
-
-      // Delivery of a port does not mean the requested server accepted the connection.
+      this.#attach(ready, timeout).catch(ready.reject)
       await ready.promise
-      if (this.#status !== 'ready') {
-        throw this.#closeError ?? new MemoriaError('The worker cache is closed.', 'MEMORIA_CLOSED')
+      if (this.#closePromise) {
+        throw new MemoriaError('The worker cache is closed.', 'MEMORIA_CLOSED')
       }
       this.#connected = true
-      this.#port.unref()
+      this.#port!.unref()
     } catch (cause) {
+      this.#releasePort()
       throw new MemoriaError('The connection failed.', 'MEMORIA_CONNECT_FAILED', cause)
     } finally {
       clearTimeout(timer)
@@ -515,7 +550,45 @@ export class WorkerCache<T = unknown> implements Cache<T> {
     }
   }
 
+  async #attach (ready: PromiseWithResolvers<void>, timeout: number): Promise<void> {
+    const { messagePort, threadId, name } = this.#options
+    const target = threadId ?? messagePort!
+    const resolved = typeof target === 'function' ? await target() : target
+
+    // A resolver can finish after close(), a timeout or even a later successful attempt.
+    if (this.#ready !== ready || this.#closePromise) {
+      if (resolved instanceof MessagePort && resolved !== this.#port) {
+        resolved.close()
+      }
+      return
+    }
+
+    if (threadId !== undefined && typeof resolved === 'number' && Number.isSafeInteger(resolved) && resolved >= 0) {
+      this.#channel = new MessageChannel()
+      this.#port = this.#channel.port1
+    } else if (messagePort !== undefined && resolved instanceof MessagePort) {
+      this.#port = resolved
+    } else {
+      throw new MemoriaError('The resolver must return a valid thread ID or message port.', 'MEMORIA_INVALID_OPTIONS')
+    }
+
+    this.#port.on('message', this.#onMessage)
+    this.#port.once('close', this.#onClose)
+    if (this.#channel) {
+      // Delivery alone does not mean the named server accepted the connection.
+      await postMessageToThread(
+        resolved as number,
+        { type: Protocol.CONNECT, name: name ?? 'default', port: this.#channel.port2 },
+        [this.#channel.port2],
+        timeout
+      )
+    }
+  }
+
   #assertReady (): void {
+    if (this.#status === 'reconnecting') {
+      throw new MemoriaError('The worker cache is disconnected.', 'MEMORIA_DISCONNECTED')
+    }
     if (this.#status !== 'ready') {
       throw new MemoriaError('The worker cache is closed.', 'MEMORIA_CLOSED')
     }
@@ -525,13 +598,21 @@ export class WorkerCache<T = unknown> implements Cache<T> {
   }
 
   async #closeResources (): Promise<void> {
+    clearTimeout(this.#retryTimer)
+    this.#ready?.reject(new MemoriaError('The worker cache is closed.', 'MEMORIA_CLOSED'))
+
     // Let accepted requests settle before closing a healthy connection.
     await Promise.allSettled(this.#requests)
+    this.#releasePort()
+  }
 
-    this.#port.off('message', this.#onMessage)
-    this.#port.off('close', this.#onClose)
-    this.#port.close()
+  #releasePort (): void {
+    this.#port?.off('message', this.#onMessage)
+    this.#port?.off('close', this.#onClose)
+    this.#port?.close()
     this.#channel?.port2.close()
+    this.#port = undefined
+    this.#channel = undefined
     this.#connected = false
   }
 
@@ -564,7 +645,7 @@ export class WorkerCache<T = unknown> implements Cache<T> {
 
   #handleClose (): void {
     if (!this.#connected) {
-      this.#disconnect(
+      this.#ready?.reject(
         new MemoriaError('The port closed before the peer confirmed readiness.', 'MEMORIA_CONNECT_FAILED')
       )
       return
@@ -574,12 +655,65 @@ export class WorkerCache<T = unknown> implements Cache<T> {
   }
 
   #disconnect (error: Error): void {
-    this.#closeError ??= error
-    this.#ready?.reject(error)
+    if (!this.#connected) {
+      this.#ready?.reject(error)
+      return
+    }
+
     for (const id of this.#pending.keys()) {
       this.#settle(id, 'reject', error)
     }
-    this.close()
+    if (this.#closePromise) {
+      this.#closeError = error
+      return
+    }
+
+    this.#releasePort()
+    this.#status = 'reconnecting'
+    try {
+      this.#events.emit('disconnect', error)
+    } finally {
+      this.#scheduleReconnect(1, error)
+    }
+  }
+
+  #scheduleReconnect (attempt: number, error: Error): void {
+    if (this.#closePromise) {
+      return
+    }
+    const { reconnectAttempts = Infinity, reconnectInterval = 1000, messagePort } = this.#options
+    if (attempt > reconnectAttempts || messagePort instanceof MessagePort) {
+      this.#closeError = error
+      this.close()
+      return
+    }
+
+    let delay: number
+    try {
+      delay = typeof reconnectInterval === 'function' ? reconnectInterval(attempt) : reconnectInterval
+      validateInterval(delay)
+    } catch (cause) {
+      this.#closeError = new MemoriaError('The reconnect interval is invalid.', 'MEMORIA_INVALID_OPTIONS', cause)
+      this.close()
+      return
+    }
+
+    if (this.#closePromise) {
+      return
+    }
+    this.#retryTimer = setTimeout(async (): Promise<void> => {
+      try {
+        await this.#handshake()
+      } catch (cause) {
+        this.#scheduleReconnect(attempt + 1, cause as Error)
+        return
+      }
+      if (!this.#closePromise) {
+        this.#status = 'ready'
+        this.#events.emit('reconnect')
+      }
+    }, delay)
+    this.#retryTimer.unref()
   }
 
   #settle (id: number, action: 'resolve' | 'reject', value: unknown): void {
@@ -592,21 +726,22 @@ export class WorkerCache<T = unknown> implements Cache<T> {
     clearTimeout(pending.timer)
     this.#pending.delete(id)
     if (!this.#pending.size) {
-      this.#port.unref()
+      this.#port!.unref()
     }
     pending[action](value)
   }
 
   #send (message: WireMessage<T>): void {
     try {
-      this.#port.postMessage(message)
+      this.#port!.postMessage(message)
     } catch (cause) {
       throw new MemoriaError('The message could not be sent over the port.', 'MEMORIA_SERIALIZATION_FAILED', cause)
     }
   }
 
-  // eslint-disable-next-line @stylistic/generator-star-spacing
-  async *#iterate<O extends IteratorOptions> (
+  // Prettier removes the space after the generator star required by Standard.
+  // prettier-ignore
+  async * #iterate<O extends IteratorOptions> (
     page: (offset: number, limit: number) => Promise<ListItem<T, O>[]>,
     options?: O
   ): AsyncIterableIterator<ListItem<T, O>> {
@@ -622,8 +757,7 @@ export class WorkerCache<T = unknown> implements Cache<T> {
     // Fetch pages independently so an abandoned iterator holds no pending request.
     while (true) {
       const items = await page(offset, batchSize)
-      // eslint-disable-next-line @stylistic/yield-star-spacing
-      yield* items
+      yield * items
       if (items.length < batchSize) {
         return
       }
@@ -632,7 +766,7 @@ export class WorkerCache<T = unknown> implements Cache<T> {
   }
 }
 
-export async function createWorkerCache<T = unknown> (options: WorkerCacheOptions<T>): Promise<Cache<T>> {
+export async function createWorkerCache<T = unknown> (options: WorkerCacheOptions<T>): Promise<WorkerCache<T>> {
   const cache = new WorkerCache<T>(options)
 
   try {

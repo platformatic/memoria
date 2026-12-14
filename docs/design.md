@@ -125,7 +125,9 @@ A single unreferenced timer targets the next expiration. `expirationResolution` 
 
 ## Worker transport
 
-The topology is a star. Each `WorkerCache` has a channel to a `WorkerServer`. Factories do not discover servers, start worker threads, or reconnect clients.
+The topology is a star. Each `WorkerCache` has a channel to a `WorkerServer`. Clients do not discover servers or start worker threads. After a connection loss, the client rejects outstanding operations and enters `reconnecting`. Each attempt uses a new channel or a fresh port from the caller's resolver. A fixed port cannot be reopened.
+
+The client retains its identity and request sequence across handshakes. It never replays requests: a server may have applied a write before losing the reply. The initial handshake fails fast, and explicit closure cancels recovery.
 
 Thread-ID setup creates a channel, transfers one port with the server name to the explicit host, and waits for readiness on the other port. Supplied `messagePort` setup skips thread routing but still waits for confirmation. The other end must already be attached by transport setup.
 
@@ -143,7 +145,9 @@ The client references its port while requests are pending, then unreferences it.
 
 ### Disconnection and shutdown
 
-A lost connection rejects outstanding requests with `MEMORIA_DISCONNECTED` and closes the worker cache. Later calls fail with `MEMORIA_CLOSED`.
+When a connection is lost, `WorkerCache` rejects outstanding requests and any new requests made while `reconnecting` with `MEMORIA_DISCONNECTED`. Once the client returns to `ready`, it accepts new requests without replaying interrupted ones.
+
+If reconnection is disabled, impossible, or out of attempts, the client closes permanently. Subsequent requests fail with `MEMORIA_CLOSED`.
 
 A timeout does not roll back remote work. With no timeout, a nonresponsive peer can leave a request pending indefinitely.
 

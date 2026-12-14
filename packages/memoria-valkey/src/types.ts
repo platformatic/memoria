@@ -24,6 +24,8 @@ export interface Subscription {
 
 export interface ValkeyCacheOptions<T = unknown> extends MemoryCacheOptions<T> {
   prefix: string
+  reconnectAttempts?: number
+  reconnectInterval?: number | ((attempt: number) => number)
   cache?: Cache<Entry<T>>
   closeCache?: boolean
   connection?: RedisOptions

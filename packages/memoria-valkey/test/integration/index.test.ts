@@ -6,6 +6,40 @@ import { type Cache, Protocol, createWorkerCache, createWorkerServer } from '@pl
 import { createValkeyCache, ValkeyCache, type ValkeyCacheOptions } from '../../src/index.ts'
 import { setTimeout } from 'node:timers/promises'
 
+for (const cluster of [false, true]) {
+  test(`a lost command socket restores reads and writes (cluster: ${cluster})`, { timeout: 15000 }, async t => {
+    const url = new URL(
+      cluster
+        ? (process.env.MEMORIA_TEST_CLUSTER ?? 'redis://127.0.0.1:7001')
+        : (process.env.MEMORIA_TEST_SERVER ?? 'redis://127.0.0.1:6379')
+    )
+    const connection = { host: url.hostname, port: Number(url.port) }
+    const calls = t.mock.method(Redis.prototype, 'call')
+    await using cache = await createValkeyCache<number>({
+      prefix: `reconnect:${randomUUID()}`,
+      ...(cluster ? { nodes: [connection] } : { connection }),
+      reconnectInterval: 10,
+      reconnectAttempts: 3
+    })
+    // The capability probe runs on the actual command socket, not on the subscriber.
+    const probe = calls.mock.calls.find(call => call.arguments[0] === 'COMMAND')
+    assert.ok(probe?.this instanceof Redis)
+    calls.mock.restore()
+    const restored = Promise.withResolvers<void>()
+    const disconnected = t.mock.fn()
+    cache.onDisconnect(disconnected)
+    cache.onReconnect(restored.resolve)
+    await cache.set('key', 1, { ttl: 30000 })
+    probe.this.disconnect()
+    await restored.promise
+    assert.equal(disconnected.mock.callCount(), 1)
+    const entry = await cache.get('key')
+    assert.equal(entry?.value, 1)
+    await cache.delete('key')
+    assert.equal(await cache.get('key'), undefined)
+  })
+}
+
 describe('cluster', () => {
   interface ClusterPair {
     writer: Cache<number>
