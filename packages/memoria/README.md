@@ -27,8 +27,8 @@ Memoria is ESM with TypeScript declarations. `Cache<T>` is the common interface 
 | ------------------------------------------------------------ | ---------- | ------------------------------------------------------------ |
 | `createCache<T>(options?: MemoryCacheOptions<T>)`            | `Cache<T>` | Ready in-memory cache.                                       |
 | `createMemoryCache<T>(options?: MemoryCacheOptions<T>)`      | `Cache<T>` | Same as `createCache`.                                       |
-| `await createWorkerCache<T>(options: WorkerCacheOptions<T>)` | `Cache<T>` | Connected worker client.                                     |
-| `await createValkeyCache<T>(options: ValkeyCacheOptions<T>)` | `Cache<T>` | Connected Valkey cache, from `@platformatic/memoria-valkey`. |
+| `await createWorkerCache<T>(options: WorkerCacheOptions<T>)` | `WorkerCache<T>` | Connected worker client.                                     |
+| `await createValkeyCache<T>(options: ValkeyCacheOptions<T>)` | `ValkeyCache<T>` | Connected Valkey cache, from `@platformatic/memoria-valkey`. |
 
 Factories return usable instances. No wrapper or separate initialization call is required. The exported `WorkerCache` and `ValkeyCache` constructors are lower-level APIs: call `connect()` before using those instances.
 
@@ -130,7 +130,7 @@ Results are ordered by `updatedAt`, oldest first. Recursive children are ordered
 
 ## Lifecycle and ownership
 
-Both `Cache` and `Server` expose `id`, `status`, `close()`, and `[Symbol.asyncDispose]()`. Each instance has its own ID. Status is `ready`, `closing`, or `closed`.
+Both `Cache` and `Server` expose `id`, `status`, `close()`, and `[Symbol.asyncDispose]()`. Each instance has its own ID. Status is `ready`, `closing`, or `closed`. Worker and [Valkey clients](../memoria-valkey/README.md#reconnection) can also be `reconnecting`.
 
 Closing rejects new work, drains accepted operations, and releases owned resources. Repeated calls return the same promise. A closed instance cannot be reopened.
 
@@ -188,11 +188,32 @@ import { createWorkerCache } from '@platformatic/memoria'
 const cache = await createWorkerCache({ threadId: hostThreadId, name: 'responses' })
 ```
 
-`WorkerCacheOptions` requires exactly one of `threadId` and `messagePort`. A supplied port must already have the server attached at its other end. The factory still waits for readiness; there is no public port-manufacturing hook.
+`WorkerCacheOptions` requires exactly one of `threadId` and `messagePort`. Supply a number or `MessagePort`, respectively, or a zero-argument function returning that value or a promise for it. The client calls the function for the first connection and every reconnect attempt. Each supplied port must already have the server attached at its other end.
 
 `name` defaults to `'default'` and is valid only with `threadId`. Thread-ID routing requires `postMessageToThread` (Node.js 22.22+ on 22.x or 24.6+ on 24.x). `connectTimeout` defaults to 5000 ms; `requestTimeout` is disabled unless supplied. Both accept non-negative safe integer milliseconds.
 
-A failed handshake closes the acquired connection. An unexpected disconnect rejects pending requests with `MEMORIA_DISCONNECTED` and closes the cache. A timed-out operation may still change data. There is no automatic discovery, worker creation, reconnection, or retry.
+### Worker reconnection
+
+`Cache<T>` exposes optional `onDisconnect` and `onReconnect` methods. Both are always available on the `WorkerCache<T>` returned by `createWorkerCache()`.
+
+The factory rejects a failed initial connection without retrying. After a successful connection, a client can reconnect to the same thread or use a resolver to find a replacement. Memoria does not start workers. A closed port cannot be reused: a static `messagePort` causes permanent closure on disconnect. Use `messagePort: () => acquirePort()` to supply a fresh port each time.
+
+```js
+const cache = await createWorkerCache({
+  threadId: () => currentWorker.threadId,
+  name: 'responses',
+  reconnectAttempts: 5,
+  reconnectInterval: attempt => Math.min(1000 * 2 ** (attempt - 1), 30000)
+})
+
+cache.onDisconnect(error => console.warn(error.code))
+cache.onReconnect(() => console.log('Worker cache ready'))
+```
+
+- `reconnectAttempts` defaults to `Infinity`. A non-negative safe integer limits attempts per disconnect. `0` disables retries. Success resets the count.
+- `reconnectInterval` defaults to `1000` ms. A function receives the attempt number starting at `1`. Each delay, including the first, must be an integer from `0` to `2147483647` ms. A thrown error or invalid result ends retries with `MEMORIA_INVALID_OPTIONS`. `connectTimeout` covers resolution and the readiness handshake for each attempt.
+- `onDisconnect` fires once when the client enters `reconnecting`. Pending and new operations reject with `MEMORIA_DISCONNECTED`. No request is queued or replayed. A timed-out or interrupted write may already have taken effect.
+- `onReconnect` fires after the same instance returns to `ready`. Both listeners return unsubscribe functions. `onClose` fires only on permanent closure, with the last error if attempts ran out. `close()` cancels recovery. Subsequent requests reject with `MEMORIA_CLOSED`.
 
 The server keeps its host thread alive. Idle worker clients and in-memory expiration timers do not.
 

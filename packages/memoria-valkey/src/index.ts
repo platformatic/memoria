@@ -6,11 +6,13 @@ import {
   type ChildrenIteratorOptions,
   type ChildrenOptions,
   type CloseListener,
+  type DisconnectListener,
   type Entry,
   type GetOptions,
   type IteratorOptions,
   type LifecycleStatus,
   type ListItem,
+  type ReconnectListener,
   type SetOptions,
   type TagFilter,
   type TraversalContext,
@@ -51,6 +53,12 @@ export type { Deserializer, Serializer, Tracking, ValkeyCacheOptions } from './t
 
 const fields = ['id', 'parentIds', 'tags', 'createdAt', 'updatedAt', 'staleAt', 'expiresAt']
 
+function validateInterval (delay: number): void {
+  if (!Number.isInteger(delay) || delay < 0 || delay > 2147483647) {
+    throw new MemoriaError('The reconnect interval must be a valid delay in milliseconds.', 'MEMORIA_INVALID_OPTIONS')
+  }
+}
+
 export class ValkeyCache<T = unknown> implements Cache<T> {
   #id: string
   #status: LifecycleStatus
@@ -63,6 +71,8 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
   #closePromise?: Promise<void>
   #closeError?: Error
   #requests: Set<Promise<void>>
+  #retryTimer?: NodeJS.Timeout
+  #setup?: PromiseWithResolvers<never>
   #options: ValkeyCacheOptions<T>
   #prefix: string
   #serializer?: Serializer<T>
@@ -77,11 +87,17 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
 
   constructor (options: ValkeyCacheOptions<T>) {
     validateSchema(options.schema)
-    for (const key of ['ttl', 'staleTtl', 'maxEntries', 'expirationResolution'] as const) {
+    for (const key of ['ttl', 'staleTtl', 'maxEntries', 'expirationResolution', 'reconnectAttempts'] as const) {
       const value = options[key]
+      if (key === 'reconnectAttempts' && value === Infinity) {
+        continue
+      }
       if (value !== undefined && (!Number.isSafeInteger(value) || value < 0)) {
         throw new MemoriaError(`The value of ${key} must be a non-negative safe integer.`, 'MEMORIA_INVALID_OPTIONS')
       }
+    }
+    if (typeof options.reconnectInterval !== 'function') {
+      validateInterval(options.reconnectInterval ?? 1000)
     }
     validateName(options?.prefix, 'prefix')
     if (options.cache !== undefined && options.cache.status !== 'ready') {
@@ -288,8 +304,9 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
     )
   }
 
-  // eslint-disable-next-line @stylistic/generator-star-spacing
-  async *#iterate<O extends IteratorOptions> (
+  // Prettier removes the space after the generator star required by Standard.
+  // prettier-ignore
+  async * #iterate<O extends IteratorOptions> (
     page: (offset: number, limit: number) => Promise<ListItem<T, O>[]>,
     options?: O
   ): AsyncIterableIterator<ListItem<T, O>> {
@@ -305,8 +322,7 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
     // Track requests per page so abandoning an iterator does not hold the cache open.
     while (true) {
       const items = await page(offset, batchSize)
-      // eslint-disable-next-line @stylistic/yield-star-spacing
-      yield* items
+      yield * items
       if (items.length < batchSize) {
         return
       }
@@ -314,12 +330,25 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
     }
   }
 
-  onClose (listener: CloseListener): Unsubscribe {
-    this.#assertReady()
+  onDisconnect (listener: DisconnectListener): Unsubscribe {
+    return this.#listen('disconnect', listener)
+  }
 
-    this.#events.on('close', listener)
+  onReconnect (listener: ReconnectListener): Unsubscribe {
+    return this.#listen('reconnect', listener)
+  }
+
+  onClose (listener: CloseListener): Unsubscribe {
+    return this.#listen('close', listener)
+  }
+
+  #listen (event: string, listener: CloseListener | DisconnectListener | ReconnectListener): Unsubscribe {
+    if (this.#status !== 'reconnecting') {
+      this.#assertReady()
+    }
+    this.#events.on(event, listener)
     return (): void => {
-      this.#events.off('close', listener)
+      this.#events.off(event, listener)
     }
   }
 
@@ -329,6 +358,8 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
 
   close (): Promise<void> {
     if (!this.#closePromise) {
+      clearTimeout(this.#retryTimer)
+      this.#setup?.reject(new MemoriaError('The cache is closed.', 'MEMORIA_CLOSED'))
       this.#status = 'closing'
       this.#closePromise = this.#closeResources()
         .catch((cause): never => {
@@ -348,6 +379,9 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
   }
 
   connect (): Promise<void> {
+    if (this.#status === 'reconnecting') {
+      return Promise.reject(new MemoriaError('The Valkey cache is disconnected.', 'MEMORIA_DISCONNECTED'))
+    }
     if (this.#status !== 'ready') {
       return Promise.reject(new MemoriaError('The cache is closed.', 'MEMORIA_CLOSED'))
     }
@@ -355,6 +389,10 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
       return Promise.resolve()
     }
 
+    return this.#startConnection()
+  }
+
+  #startConnection (): Promise<void> {
     this.#connectPromise ??= this.#connect().catch((cause): never => {
       this.#connectPromise = undefined
       throw cause instanceof MemoriaError
@@ -374,16 +412,83 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
       this.#deserializer = bytes => codec.unpack(bytes)
     }
 
+    if (this.#status === 'reconnecting') {
+      await this.#invalidateCache(null)
+    }
     await this.#createClient()
-    if (this.#status !== 'ready') {
-      throw new MemoriaError('The cache is closed.', 'MEMORIA_CLOSED')
+  }
+
+  #onDisconnect (client: Client): void {
+    if (client !== this.#client) {
+      return
+    }
+    if (!this.#connected) {
+      this.#setup?.reject(new MemoriaError('The Valkey connection ended before it was ready.', 'MEMORIA_STORAGE_ERROR'))
+      return
+    }
+    this.#connected = false
+    const error = new MemoriaError('The Valkey connection was lost.', 'MEMORIA_DISCONNECTED')
+    if (this.#closePromise) {
+      this.#closeError = error
+      return
     }
 
-    this.#connected = true
+    this.#status = 'reconnecting'
+    this.#connectPromise = undefined
+
+    // Let iovalkey finish removing nodes before disconnect resets the same pool.
+    queueMicrotask(() => {
+      try {
+        this.#disconnect()
+      } catch (cause) {
+        process.emitWarning(cause)
+      }
+    })
+
+    try {
+      this.#events.emit('disconnect', error)
+    } finally {
+      this.#retry(1, error)
+    }
+  }
+
+  #retry (attempt: number, error: Error): void {
+    if (this.#closePromise) {
+      return
+    }
+    const { reconnectAttempts = Infinity, reconnectInterval = 1000 } = this.#options
+    if (attempt <= reconnectAttempts) {
+      try {
+        const delay = typeof reconnectInterval === 'function' ? reconnectInterval(attempt) : reconnectInterval
+        validateInterval(delay)
+        if (!this.#closePromise) {
+          this.#retryTimer = setTimeout(() => this.#reconnect(attempt), delay).unref()
+        }
+        return
+      } catch (cause) {
+        error = new MemoriaError('The reconnect interval is invalid.', 'MEMORIA_INVALID_OPTIONS', cause)
+      }
+    }
+
+    this.#closeError = error
+    this.close().catch((cause): void => process.emitWarning(cause))
+  }
+
+  async #reconnect (attempt: number): Promise<void> {
+    try {
+      await this.#startConnection()
+    } catch (cause) {
+      this.#retry(attempt + 1, cause as Error)
+      return
+    }
+    if (!this.#closePromise && this.#connected) {
+      this.#status = 'ready'
+      this.#events.emit('reconnect')
+    }
   }
 
   async #read (id: string, withValue = false): Promise<Entry<T> | undefined> {
-    this.#assertConnected()
+    const client = this.#assertConnected()
     validateName(id, 'id')
 
     try {
@@ -401,13 +506,16 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
           : undefined
       if (entry && !this.#isExpired(entry, Date.now())) {
         if (withValue && this.#options.schema) {
-          return { ...entry, value: await validateValue(this.#options.schema, entry.value) }
+          const value = await validateValue(this.#options.schema, entry.value)
+          this.#assertConnected(client)
+          return { ...entry, value }
         }
         return entry
       }
       if (entry) {
         await this.#invalidateCache(id)
       }
+      this.#assertConnected(client)
       if (!withValue) {
         return await this.#readEntry(id)
       }
@@ -420,6 +528,7 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
         const entry = await this.#readEntry(id, true)
         if (entry && this.#pendingCacheUpdates.get(id) === sequence) {
           await this.#remember(entry, sequence)
+          this.#assertConnected(client)
         }
         return entry
       } finally {
@@ -457,7 +566,9 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
 
     // Reject invalid values before replacement can invalidate descendants or change storage.
     if (this.#options.schema) {
+      const client = this.#assertConnected()
       value = await validateValue(this.#options.schema, value)
+      this.#assertConnected(client)
     }
 
     // Replacement invalidates descendants, including those absent from the internal cache.
@@ -633,6 +744,7 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
 
       // Drop the previous copy before sending the write, never after a newer operation has filled it.
       await this.#invalidateCache(entry.id)
+      this.#assertConnected(client)
       const sequence = ++this.#cacheUpdateSequence
       this.#pendingCacheUpdates.set(entry.id, sequence)
 
@@ -642,6 +754,7 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
         if (this.#pendingCacheUpdates.get(entry.id) === sequence) {
           await this.#remember(entry, sequence)
         }
+        this.#assertConnected(client)
       } finally {
         if (this.#pendingCacheUpdates.get(entry.id) === sequence) {
           this.#pendingCacheUpdates.delete(entry.id)
@@ -781,7 +894,7 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
     }
   }
 
-  async #createClient (): Promise<Client> {
+  async #createClient (): Promise<void> {
     const driver = await import('iovalkey').catch((cause): never => {
       if (cause.code === 'ERR_MODULE_NOT_FOUND') {
         throw new MemoriaError('Install iovalkey to use ValkeyCache.', 'MEMORIA_MISSING_DEPENDENCY', cause)
@@ -790,32 +903,53 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
     })
     this.#fieldCommand = driver.Command
 
+    if (this.#closePromise) {
+      throw new MemoriaError('The cache is closed.', 'MEMORIA_CLOSED')
+    }
+
+    // The cache owns retries. Never let the driver replay interrupted writes.
+    const noRetry = (): null => null
+    const commands = {
+      retryStrategy: noRetry,
+      reconnectOnError: null,
+      enableOfflineQueue: false,
+      autoResendUnfulfilledCommands: false
+    }
     const { nodes, connection, cluster } = this.#options
-    const client = nodes
-      ? new driver.Cluster(nodes, {
-          ...cluster, // eslint-disable-line @stylistic/indent
-          redisOptions: { ...connection, ...cluster?.redisOptions }, // eslint-disable-line @stylistic/indent
-          lazyConnect: true // eslint-disable-line @stylistic/indent
-        }) // eslint-disable-line @stylistic/indent
-      : new driver.Redis({ ...connection, lazyConnect: true })
+    let client: Client
+    if (nodes) {
+      client = new driver.Cluster(nodes, {
+        ...cluster,
+        redisOptions: { ...connection, ...cluster?.redisOptions, ...commands },
+        clusterRetryStrategy: noRetry,
+        enableOfflineQueue: false,
+        retryDelayOnFailover: 0,
+        retryDelayOnClusterDown: 0,
+        lazyConnect: true
+      })
+    } else {
+      client = new driver.Redis({ ...connection, ...commands, lazyConnect: true })
+    }
     this.#client = client
 
+    const setup = Promise.withResolvers<never>()
+    this.#setup = setup
+    const lost = this.#onDisconnect.bind(this, client)
+    client.once('close', lost)
+    client.once('end', lost)
+    if (client instanceof driver.Cluster) {
+      // The cluster stays open when just one primary drops.
+      client.on('-node', (node: Redis): void => {
+        if (this.#subscriptions.has(node)) {
+          lost()
+        }
+      })
+    }
+
     try {
-      // A cluster can reconnect during its first ready check. In iovalkey that
-      // reconnect emits ready without settling the original connect() promise.
-      const ready = Promise.withResolvers<void>()
-      const onEnd = this.#onConnectionEnd.bind(this, ready)
-      client.once('ready', ready.resolve)
-      client.once('end', onEnd)
-      try {
-        client.connect().catch(ready.reject)
-        await ready.promise
-      } finally {
-        client.off('ready', ready.resolve)
-        client.off('end', onEnd)
-      }
+      await Promise.race([client.connect(), setup.promise])
       const primaries = client instanceof driver.Cluster ? client.nodes('master') : [client]
-      await Promise.all(
+      const probes = Promise.all(
         primaries.map(async (node): Promise<void> => {
           const commands = await node.call('COMMAND', 'INFO', 'HSETEX')
           const [command] = commands as unknown[]
@@ -824,11 +958,13 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
           }
         })
       )
-      await this.#syncSubscriptions(client instanceof driver.Cluster ? client.nodes('master') : [client])
+      await Promise.race([probes, setup.promise])
+      const nodes = client instanceof driver.Cluster ? client.nodes('master') : [client]
+      await Promise.race([this.#syncSubscriptions(nodes), setup.promise])
       if (client instanceof driver.Cluster) {
         client.on('refresh', this.#onClusterRefresh.bind(this, client))
       }
-      return client
+      this.#connected = true
     } catch (cause) {
       try {
         this.#disconnect()
@@ -836,15 +972,13 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
         process.emitWarning(error)
       }
       throw cause
+    } finally {
+      this.#setup = undefined
     }
   }
 
-  #onConnectionEnd (ready: PromiseWithResolvers<void>): void {
-    ready.reject(new MemoriaError('The Valkey connection ended before it was ready.', 'MEMORIA_STORAGE_ERROR'))
-  }
-
   async #onClusterRefresh (client: Cluster): Promise<void> {
-    if (this.#client !== client) {
+    if (!this.#connected || this.#client !== client) {
       return
     }
 
@@ -922,7 +1056,7 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
     const client = node.duplicate({
       lazyConnect: true,
       autoResubscribe: false,
-      retryStrategy: node.options.retryStrategy ?? this.#subscriptionRetryDelay.bind(this)
+      retryStrategy: this.#subscriptionRetryDelay.bind(this)
     })
     const first = Promise.withResolvers<void>()
     const subscription: Subscription = { client, ready: first.promise, active: false }
@@ -1131,12 +1265,10 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
   }
 
   #assertReady (): void {
-    if (this.#status !== 'ready') {
+    if (this.#status === 'closing' || this.#status === 'closed') {
       throw new MemoriaError('The cache is closed.', 'MEMORIA_CLOSED')
     }
-    if (!this.#connected) {
-      throw new MemoriaError('The Valkey cache is not connected.', 'MEMORIA_NOT_CONNECTED')
-    }
+    this.#assertConnected()
   }
 
   #entryKey (id: string): string {
@@ -1190,23 +1322,28 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
   }
 
   #commandError (cause: unknown): MemoriaError {
+    if (!this.#connected) {
+      return new MemoriaError('The Valkey connection was lost.', 'MEMORIA_DISCONNECTED', cause)
+    }
     return cause instanceof MemoriaError
       ? cause
       : new MemoriaError('The Valkey command failed.', 'MEMORIA_STORAGE_ERROR', cause)
   }
 
-  #assertConnected (): void {
-    // Public methods reject new requests while closing, but accepted requests retain their connection.
-    /* c8 ignore next 3 - hard to test */
-    if (!this.#client) {
-      throw new MemoriaError('The cache is closed.', 'MEMORIA_CLOSED')
+  #assertConnected (client = this.#client): Client {
+    // A local cache or schema may finish after a replacement connection is ready.
+    if (client !== this.#client || this.#status === 'reconnecting') {
+      throw new MemoriaError('The Valkey connection was lost.', 'MEMORIA_DISCONNECTED')
     }
+    if (!client || !this.#connected) {
+      throw new MemoriaError('The Valkey cache is not connected.', 'MEMORIA_NOT_CONNECTED')
+    }
+    return client
   }
 
   async #readEntry (id: string, withValue = false): Promise<Entry<T> | undefined> {
-    this.#assertConnected()
-
-    const [storedId, parents, tags, created, updated, stale, expires, bytes] = await this.#client!.hmgetBuffer(
+    const client = this.#assertConnected()
+    const [storedId, parents, tags, created, updated, stale, expires, bytes] = await client.hmgetBuffer(
       this.#entryKey(id),
       ...(withValue ? [...fields, 'value'] : fields)
     )
@@ -1228,6 +1365,7 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
     }
     if (withValue && this.#options.schema) {
       value = await validateValue(this.#options.schema, value as T)
+      this.#assertConnected(client)
     }
     return {
       id,
@@ -1242,13 +1380,14 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
   }
 
   async #listIndexes (groups: string[][], options: IndexListOptions): Promise<(string | Entry<T>)[]> {
-    this.#assertConnected()
+    const client = this.#assertConnected()
 
     /* c8 ignore next 3 - hard to test */
     if (![options.offset, options.limit].every((value): boolean => Number.isSafeInteger(value) && value >= 0)) {
       throw new MemoriaError('The offset and limit must be non-negative integers.', 'MEMORIA_INVALID_OPTIONS')
     }
     const indexes = await this.#readIndexes([...new Set(groups.flat())])
+    this.#assertConnected(client)
 
     // Intersect each tag group, then combine the groups before ordering the candidates.
     const matches = new Map<string, number>()
@@ -1324,7 +1463,7 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
   }
 }
 
-export async function createValkeyCache<T = unknown> (options: ValkeyCacheOptions<T>): Promise<Cache<T>> {
+export async function createValkeyCache<T = unknown> (options: ValkeyCacheOptions<T>): Promise<ValkeyCache<T>> {
   const cache = new ValkeyCache<T>(options)
   try {
     await cache.connect()

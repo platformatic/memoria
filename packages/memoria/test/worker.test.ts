@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { test, type TestContext, describe } from 'node:test'
-import { Worker, MessageChannel } from 'node:worker_threads'
+import { Worker, MessageChannel, type MessagePort } from 'node:worker_threads'
 import {
   MemoryCache,
+  MemoriaError,
   WorkerServer,
   createWorkerCache,
   createWorkerServer,
@@ -118,7 +119,7 @@ describe('server', () => {
       const worker = new Worker(new URL('./worker.ts', import.meta.url))
       t.after(() => worker.terminate())
       await once(worker, 'message')
-      const options = { threadId: worker.threadId, name: 'worker' }
+      const options = { threadId: worker.threadId, name: 'worker', reconnectAttempts: 0 }
       const writer = await createWorkerCache<number>(options)
       const reader = await createWorkerCache<number>(options)
       t.after(() => writer.close())
@@ -155,6 +156,250 @@ describe('server', () => {
     await pending
     await cache.close()
     assert.equal(cache.status, 'closed')
+  })
+})
+
+describe('worker reconnection', { timeout: 5000 }, () => {
+  test('concurrent connect calls share a single handshake and cannot reopen a closed cache', async () => {
+    const { port1, port2 } = new MessageChannel()
+    let calls = 0
+    const cache = new WorkerCache({
+      messagePort: () => {
+        calls++
+        return port1
+      }
+    })
+    port2.postMessage({ type: Protocol.READY })
+    await Promise.all([cache.connect(), cache.connect()])
+    await cache.connect()
+    assert.equal(calls, 1)
+    await cache.close()
+    await assert.rejects(cache.connect(), { code: 'MEMORIA_CLOSED' })
+  })
+
+  test('closing after READY but before connect resolves cancels the handshake', async () => {
+    const { port1, port2 } = new MessageChannel()
+    const cache = new WorkerCache({ messagePort: port1 })
+    const connecting = cache.connect()
+    port1.once('message', () => cache.close())
+    port2.postMessage({ type: Protocol.READY })
+    await assert.rejects(connecting, { code: 'MEMORIA_CONNECT_FAILED' })
+    await cache.close()
+  })
+
+  test('invalid resolver results and malformed initial frames fail without retries', async () => {
+    function hasCause (code: string): (error: unknown) => boolean {
+      return error =>
+        error instanceof MemoriaError &&
+        error.code === 'MEMORIA_CONNECT_FAILED' &&
+        error.cause instanceof MemoriaError &&
+        error.cause.code === code
+    }
+
+    await assert.rejects(createWorkerCache({ threadId: () => -1 }), hasCause('MEMORIA_INVALID_OPTIONS'))
+    const { port1, port2 } = new MessageChannel()
+    port2.postMessage(null)
+    await assert.rejects(createWorkerCache({ messagePort: port1 }), hasCause('MEMORIA_SERIALIZATION_FAILED'))
+  })
+
+  test('losing a draining port rejects pending requests without reconnecting', async () => {
+    const { port1, port2 } = new MessageChannel()
+    port2.postMessage({ type: Protocol.READY })
+    const cache = await createWorkerCache({ messagePort: () => port1 })
+    const pending = assert.rejects(cache.get('pending'), { code: 'MEMORIA_DISCONNECTED' })
+    const closing = cache.close()
+    port2.close()
+    await Promise.all([pending, closing])
+    assert.equal(cache.status, 'closed')
+  })
+
+  test('a backoff callback can close the cache before scheduling a retry', async () => {
+    await using server = new WorkerServer()
+    const closed = Promise.withResolvers<Error | undefined>()
+    const cache = await createWorkerCache({
+      messagePort: () => attachPort(),
+      reconnectInterval: (): number => {
+        cache.close()
+        return 0
+      }
+    })
+    cache.onClose(closed.resolve)
+    await server.close()
+    assert.equal(await closed.promise, undefined)
+    assert.equal(cache.status, 'closed')
+  })
+
+  test('a thread resolver follows a replacement worker without replacing the cache', async t => {
+    const first = new Worker(new URL('./worker.ts', import.meta.url))
+    const second = new Worker(new URL('./worker.ts', import.meta.url))
+    t.after(() => first.terminate())
+    t.after(() => second.terminate())
+    await Promise.all([once(first, 'message'), once(second, 'message')])
+
+    let host = first
+    await using cache = await createWorkerCache({
+      name: 'worker',
+      threadId: async () => host.threadId,
+      reconnectInterval: 0
+    })
+    const id = cache.id
+    const restored = Promise.withResolvers<void>()
+    cache.onReconnect(restored.resolve)
+    await cache.set('old', 1)
+    host = second
+    await first.terminate()
+    await restored.promise
+    assert.equal(cache.id, id)
+    assert.equal(await cache.get('old'), undefined)
+    await cache.set('new', 2)
+    assert.deepEqual(await cache.list(), ['new'])
+  })
+
+  test('backoff resets after recovery and interrupted operations are never replayed', async t => {
+    const server = new WorkerServer()
+    t.after(() => server.close())
+    const first = new MessageChannel()
+    first.port2.postMessage({ type: Protocol.READY })
+    let calls = 0
+    let port = first.port1
+    const attempts: number[] = []
+    await using cache = await createWorkerCache({
+      messagePort: () => {
+        calls++
+        if (calls === 2) {
+          throw new Error('Server unavailable.')
+        }
+        if (calls > 2) {
+          port = attachPort()
+        }
+        return port
+      },
+      reconnectAttempts: 2,
+      reconnectInterval: attempt => {
+        attempts.push(attempt)
+        return attempt
+      }
+    })
+    const events: string[] = []
+    const removed = t.mock.fn()
+    cache.onDisconnect(removed)()
+    cache.onReconnect(removed)()
+    cache.onDisconnect(error => {
+      assert.match(error.message, /connection was lost/)
+      events.push(cache.status)
+    })
+    cache.onReconnect(() => {
+      events.push(cache.status)
+    })
+    const lost = Promise.withResolvers<Error>()
+    cache.onDisconnect(lost.resolve)
+    first.port2.once('message', () => first.port2.close())
+    const pending = assert.rejects(cache.set('pending', 1), { code: 'MEMORIA_DISCONNECTED' })
+    await lost.promise
+    const restored = Promise.withResolvers<void>()
+    cache.onReconnect(restored.resolve)
+    await assert.rejects(cache.set('offline', 2), { code: 'MEMORIA_DISCONNECTED' })
+    await pending
+    await restored.promise
+    assert.deepEqual(await cache.list(), [])
+
+    const again = Promise.withResolvers<void>()
+    cache.onReconnect(again.resolve)
+    port.close()
+    await again.promise
+    assert.deepEqual(attempts, [1, 2, 1])
+    assert.deepEqual(events, ['reconnecting', 'ready', 'reconnecting', 'ready'])
+    assert.equal(removed.mock.callCount(), 0)
+  })
+
+  test('exhaustion closes once with the last handshake error', async () => {
+    await using server = new WorkerServer()
+    let calls = 0
+    const cache = await createWorkerCache({
+      messagePort: () => {
+        if (++calls === 1) {
+          return attachPort()
+        }
+        const { port1, port2 } = new MessageChannel()
+        port2.close()
+        return port1
+      },
+      reconnectAttempts: 2,
+      reconnectInterval: 0
+    })
+    const closed = Promise.withResolvers<Error | undefined>()
+    cache.onClose(closed.resolve)
+    await server.close()
+    const error = await closed.promise
+    assert.ok(error && 'code' in error)
+    assert.equal(error.code, 'MEMORIA_CONNECT_FAILED')
+    assert.equal(calls, 3)
+    assert.equal(cache.status, 'closed')
+    await assert.rejects(cache.get('key'), { code: 'MEMORIA_CLOSED' })
+  })
+
+  test('close interrupts a resolver and disposes its late port', async () => {
+    await using server = new WorkerServer()
+    const started = Promise.withResolvers<void>()
+    const late = Promise.withResolvers<MessagePort>()
+    let first = true
+    const cache = await createWorkerCache({
+      messagePort: async () => {
+        if (first) {
+          first = false
+          return attachPort()
+        }
+        started.resolve()
+        return late.promise
+      },
+      reconnectInterval: 0
+    })
+    await server.close()
+    await started.promise
+    await cache.close()
+    const { port1, port2 } = new MessageChannel()
+    const released = once(port2, 'close')
+    late.resolve(port1)
+    await released
+    assert.equal(cache.status, 'closed')
+  })
+
+  test('a bad backoff stops reconnection', async () => {
+    await using server = new WorkerServer()
+    const cache = await createWorkerCache({ messagePort: () => attachPort(), reconnectInterval: () => -1 })
+    const closed = Promise.withResolvers<Error | undefined>()
+    cache.onClose(closed.resolve)
+    await server.close()
+    const error = await closed.promise
+    assert.ok(error && 'code' in error)
+    assert.equal(error.code, 'MEMORIA_INVALID_OPTIONS')
+  })
+
+  test('the default delay is one second and close cancels the next attempt', async t => {
+    await using server = new WorkerServer()
+    let calls = 0
+    const cache = await createWorkerCache({
+      messagePort: () => {
+        if (++calls > 1) {
+          throw new Error('Server unavailable.')
+        }
+        return attachPort()
+      }
+    })
+    const lost = Promise.withResolvers<Error>()
+    cache.onDisconnect(lost.resolve)
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    await server.close()
+    await lost.promise
+    t.mock.timers.tick(999)
+    assert.equal(calls, 1)
+    t.mock.timers.tick(1)
+    await setImmediate()
+    assert.equal(calls, 2)
+    assert.equal(cache.status, 'reconnecting')
+    await cache.close()
+    t.mock.timers.tick(1000)
+    assert.equal(calls, 2)
   })
 })
 
@@ -527,6 +772,8 @@ describe('worker cache options and pagination', () => {
     for (const options of [
       {},
       { threadId: -1 },
+      { threadId: 1, reconnectAttempts: -1 },
+      { threadId: 1, reconnectInterval: 2147483648 },
       { threadId: 1, connectTimeout: -1 },
       { threadId: 1, requestTimeout: 0.5 }
     ]) {

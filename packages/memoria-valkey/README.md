@@ -17,7 +17,7 @@ try {
 }
 ```
 
-`createValkeyCache<T>(options)` waits for command and subscription connections and returns a ready `Cache<T>`. If setup fails, it releases the connections and any owned internal cache before rejecting. There is no separate initialization call in the application setup.
+`createValkeyCache<T>(options)` waits for command and subscription connections and returns a ready `ValkeyCache<T>`. If setup fails, it releases the connections and any owned internal cache before rejecting. There is no separate initialization call in the application setup.
 
 The cache supports `await using` for asynchronous cleanup:
 
@@ -115,6 +115,8 @@ The optional `schema` implements Standard Schema v1 for entry values. It validat
 | `cache`                | Implicit memory cache          | Any `Cache<Entry<T>>` for internal copies. Supplied caches are borrowed by default.                                                  |
 | `closeCache`           | `false` for supplied caches    | Close a supplied internal cache on shutdown or failed setup. Implicit caches are always closed.                                      |
 | `connection`           | `RedisOptions` from `iovalkey` | Standalone connection settings, or base settings for cluster nodes. Supports the driver's authentication and TLS settings.           |
+| `reconnectAttempts`    | `Infinity`                     | Maximum attempts per disconnect. Set to `0` to close immediately. |
+| `reconnectInterval`    | `1000` ms                      | Delay before each attempt, or `(attempt: number) => number` starting at attempt `1`. |
 | `nodes`                | Non-empty `ClusterNode[]`      | Seed nodes selecting cluster mode.                                                                                                   |
 | `cluster`              | `ClusterOptions`               | Cluster driver settings; requires `nodes`.                                                                                           |
 | `tracking`             | `'auto'`                       | `'auto'`, `'native'`, or `'pubsub'`; see below.                                                                                      |
@@ -140,6 +142,14 @@ const cache = await createValkeyCache<string>({
 ```
 
 The cache exposes the full [core API](../memoria/README.md#cache-api), including lists with `offset` and `limit`, and asynchronous iterators with `batchSize`. No wrapper is needed.
+
+## Reconnection
+
+After initial setup, losing the command connection or a cluster primary puts the cache in `reconnecting` and fires `onDisconnect(error)` once. New requests reject immediately with `MEMORIA_DISCONNECTED`. Pending requests reject with the same code once the driver, local cache or schema validator settles. Memoria overrides the driver's command connection retry, offline queue and resend settings. It never replays interrupted requests. A write may already have taken effect.
+
+The cache clears its internal copies, reconnects and restores subscriptions and tracking before returning to `ready` and firing `onReconnect()`. Both registration methods return unsubscribe functions. Success resets the attempt count. For exponential backoff, use `reconnectInterval: attempt => Math.min(1000 * 2 ** (attempt - 1), 30000)`.
+
+`close()` cancels recovery. Exhausting attempts closes the cache and passes the last error to `onClose`. Delays must be integer milliseconds from `0` to `2147483647`; a throwing or invalid backoff ends recovery with `MEMORIA_INVALID_OPTIONS`. Subscribers still reconnect independently when only a subscription is lost.
 
 ## Tracking and invalidation
 
@@ -188,6 +198,7 @@ Use `error.code` and inspect `cause` for the underlying failure:
 | `MEMORIA_SERIALIZATION_FAILED` | A value could not be serialized or deserialized.                                                  |
 | `MEMORIA_VALIDATION_FAILED`    | A value did not match the configured schema, or the validator threw. Inspect `cause` for details. |
 | `MEMORIA_NOT_CONNECTED`        | A lower-level cache instance was used before connection setup completed. Use the async factory.   |
+| `MEMORIA_DISCONNECTED`         | The command connection was lost or the cache is reconnecting. |
 | `MEMORIA_INVALID_OPTIONS`      | Invalid backend, lifetime, naming, or pagination settings.                                        |
 | `MEMORIA_CLOSED`               | An operation was requested during or after closure.                                               |
 | `MEMORIA_CLOSE_FAILED`         | Cleanup failed; inspect the retained cause.                                                       |

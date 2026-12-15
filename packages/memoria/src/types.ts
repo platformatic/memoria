@@ -4,7 +4,7 @@ import type { Protocol } from './shared.ts'
 
 export type Unsubscribe = () => void
 
-export type LifecycleStatus = 'ready' | 'closing' | 'closed'
+export type LifecycleStatus = 'ready' | 'reconnecting' | 'closing' | 'closed'
 
 export interface Deadline {
   id: string
@@ -19,6 +19,8 @@ export interface TraversalContext {
 }
 
 export type CloseListener = (error: Error | undefined) => void | Promise<void>
+export type DisconnectListener = (error: Error) => void | Promise<void>
+export type ReconnectListener = () => void | Promise<void>
 
 export type TagFilter = readonly (string | readonly string[])[]
 
@@ -181,6 +183,8 @@ export interface Cache<T = unknown> {
     options?: O
   ): AsyncIterableIterator<ListItem<T, O>>
 
+  onDisconnect? (listener: DisconnectListener): Unsubscribe
+  onReconnect? (listener: ReconnectListener): Unsubscribe
   onClose (listener: CloseListener): Unsubscribe
   close (): Promise<void>
   [Symbol.asyncDispose] (): Promise<void>
@@ -206,8 +210,10 @@ export interface MemoryCacheOptions<T = unknown> extends CacheOptions<T> {
 }
 
 export interface WorkerCacheOptions<T = unknown> extends CacheOptions<T> {
-  threadId?: number
-  messagePort?: MessagePort
+  threadId?: number | (() => number | Promise<number>)
+  messagePort?: MessagePort | (() => MessagePort | Promise<MessagePort>)
+  reconnectAttempts?: number
+  reconnectInterval?: number | ((attempt: number) => number)
   name?: string
   connectTimeout?: number
   requestTimeout?: number
