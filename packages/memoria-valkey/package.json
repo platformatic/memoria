@@ -1,6 +1,6 @@
 {
   "name": "@platformatic/memoria-valkey",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "type": "module",
   "description": "A dependency-aware Valkey and Redis cache for Memoria",
   "repository": {
