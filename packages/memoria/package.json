@@ -3,6 +3,7 @@
   "version": "0.3.0",
   "type": "module",
   "description": "A dependency-aware cache for Node.js and worker threads",
+  "license": "Apache-2.0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/platformatic/memoria.git",
