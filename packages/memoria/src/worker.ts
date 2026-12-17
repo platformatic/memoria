@@ -2,12 +2,14 @@ import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import { MessageChannel, MessagePort, postMessageToThread } from 'node:worker_threads'
 import { MemoryCache } from './cache.ts'
+import { NamespacedCache, tagFor, type TaggedCache } from './namespace.ts'
 import { validateSchema, validateValue } from './schema.ts'
 import {
   kPortClosingListener,
   kPortMessagingListener,
   MemoriaError,
   Protocol,
+  validateName,
   type PortWithListeners
 } from './shared.ts'
 import type {
@@ -23,6 +25,7 @@ import type {
   IteratorOptions,
   LifecycleStatus,
   ListItem,
+  NamespaceDefaults,
   Operation,
   ReconnectListener,
   Response,
@@ -44,7 +47,7 @@ export class WorkerServer<T = unknown> implements Server {
   #id: string
   #status: LifecycleStatus
   #closePromise?: Promise<void>
-  #cache: Cache<T>
+  #cache: TaggedCache<T>
   #closeCache: boolean
   #name: string
   #ports: Set<PortWithListeners>
@@ -174,7 +177,7 @@ export class WorkerServer<T = unknown> implements Server {
       }
 
       const operation = message as Operation<T>
-      let result: Entry<T> | (string | Entry<T>)[] | void
+      let result: unknown
 
       // Translate wire requests into cache calls at the transport boundary.
       switch (operation.type) {
@@ -187,8 +190,17 @@ export class WorkerServer<T = unknown> implements Server {
         case Protocol.DELETE:
           result = await this.#cache.delete(operation.key)
           break
+        case Protocol.DELETE_BY_TAGS:
+          await this.#cache.deleteByTags(operation.tags, operation.internalTag)
+          break
         case Protocol.UPDATE_VALIDITY:
           result = await this.#cache.updateValidity(operation.key, operation.expiresAt)
+          break
+        case Protocol.GET_METADATA:
+          result = await this.#cache.getMetadata(operation.key, operation.options)
+          break
+        case Protocol.UPDATE_METADATA:
+          await this.#cache.updateMetadata(operation.key, operation.metadata)
           break
         case Protocol.LIST:
           result = await this.#cache.list(operation.options)
@@ -342,20 +354,48 @@ export class WorkerCache<T = unknown> implements Cache<T> {
     return this.#status
   }
 
+  namespace<V = T> (name: string, defaults?: NamespaceDefaults): Cache<V> {
+    return new NamespacedCache<V>(this, name, defaults, this.#options.namespace)
+  }
+
+  ref (id: string): string {
+    validateName(id, 'id')
+    return id
+  }
+
+  belongsTo (id: string): boolean {
+    validateName(id, 'id')
+    return true
+  }
+
   get (key: string, options?: GetOptions): Promise<Entry<T> | undefined> {
     return this.#request({ type: Protocol.GET, key, options })
   }
 
-  set (key: string, value: T, options?: SetOptions): Promise<void> {
-    return this.#request({ type: Protocol.SET, key, value, options })
+  async set (key: string, value: T, options: SetOptions = {}): Promise<void> {
+    validateName(key, 'id')
+    const tagged = { ...options, internalTag: tagFor(key, options, this.#options.namespace?.mapper) }
+    return this.#request({ type: Protocol.SET, key, value, options: tagged })
   }
 
   delete (key: string): Promise<void> {
     return this.#request({ type: Protocol.DELETE, key })
   }
 
+  deleteByTags (tags: TagFilter, internalTag?: string): Promise<void> {
+    return this.#request({ type: Protocol.DELETE_BY_TAGS, tags, internalTag })
+  }
+
   updateValidity (key: string, expiresAt: number | null): Promise<void> {
     return this.#request({ type: Protocol.UPDATE_VALIDITY, key, expiresAt })
+  }
+
+  getMetadata (key: string, options?: GetOptions): Promise<unknown> {
+    return this.#request({ type: Protocol.GET_METADATA, key, options })
+  }
+
+  updateMetadata (key: string, metadata: unknown): Promise<void> {
+    return this.#request({ type: Protocol.UPDATE_METADATA, key, metadata })
   }
 
   list<O extends BaseListOptions = {}> (options?: O): Promise<ListItem<T, O>[]> {
@@ -443,6 +483,10 @@ export class WorkerCache<T = unknown> implements Cache<T> {
 
     try {
       const response = await pending.promise
+      // Metadata can have any shape and is independent of the value schema.
+      if (operation.type === Protocol.GET_METADATA) {
+        return response as Response<T, O>
+      }
       const result = response as Entry<T> | (string | Entry<T>)[] | undefined
       if (this.#options.schema) {
         if (Array.isArray(result)) {

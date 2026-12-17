@@ -12,7 +12,10 @@ export const Protocol = {
   GET: 'plt.memoria.get',
   SET: 'plt.memoria.set',
   DELETE: 'plt.memoria.delete',
+  DELETE_BY_TAGS: 'plt.memoria.deleteByTags',
   UPDATE_VALIDITY: 'plt.memoria.updateValidity',
+  GET_METADATA: 'plt.memoria.getMetadata',
+  UPDATE_METADATA: 'plt.memoria.updateMetadata',
   LIST: 'plt.memoria.list',
   LIST_BY_TAGS: 'plt.memoria.listByTags',
   CHILDREN: 'plt.memoria.children'
@@ -55,13 +58,20 @@ export function validateEntryNames (id: string, options: SetOptions): void {
   }
 }
 
-export function validateTagFilter (tags: TagFilter): void {
+export function isPublicTag (tag: string): boolean {
+  return !tag.startsWith('::')
+}
+
+export function validateTagFilter (tags: TagFilter, internalTag?: string | null): void {
   for (const group of tags) {
     if (typeof group === 'string') {
       validateName(group, 'tag')
     } else {
       for (const tag of group) {
-        validateName(tag, 'tag')
+        // A view prefixes each intersection with its own index key.
+        if (!internalTag || tag !== internalTag) {
+          validateName(tag, 'tag')
+        }
       }
     }
   }

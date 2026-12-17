@@ -12,6 +12,7 @@ import {
   Protocol,
   createCache,
   createMemoryCache,
+  listMemoryCaches,
   type Entry
 } from '../src/index.ts'
 import { attachPort } from './ports.ts'
@@ -19,6 +20,43 @@ import { isValidName } from '../src/validators.ts'
 import { setImmediate } from 'node:timers/promises'
 
 describe('cache', () => {
+  test('deleteByTags validates the entire filter and deletes overlapping matches before close', async () => {
+    await using cache = createCache()
+    await cache.set('parent', 1, { tags: ['red', 'blue'] })
+    await cache.set('child', 2, { tags: ['green'], parentIds: ['parent'] })
+    await cache.set('other', 3, { tags: ['green'] })
+    await cache.set('keep', 4, { tags: ['red'] })
+    await cache.deleteByTags([])
+    await assert.rejects(cache.deleteByTags(['red', '::private']), { code: 'MEMORIA_INVALID_OPTIONS' })
+    assert.deepEqual(await cache.list(), ['parent', 'child', 'other', 'keep'])
+
+    await cache.deleteByTags([['red', 'blue'], 'green'])
+    assert.deepEqual(await cache.list(), ['keep'])
+    const pending = cache.deleteByTags(['red'])
+    await cache.close()
+    await pending
+    await assert.rejects(cache.deleteByTags(['red']), { code: 'MEMORIA_CLOSED' })
+  })
+
+  test('discovery distinguishes namesakes and counts only live entries before cleanup', async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: 100 })
+    await using first = createCache({ name: 'users', expirationResolution: 10000 })
+    await using second = createMemoryCache({ name: 'users' })
+    await using hidden = new MemoryCache({ discoverable: false })
+    await hidden.set('private', 1)
+    await first.set('expired', 1, { ttl: 50 })
+    await first.set('stale', 2, { ttl: 50, staleTtl: 100 })
+    t.mock.timers.tick(100)
+
+    assert.deepEqual(await listMemoryCaches(), [
+      { id: first.id, name: 'users', size: 1 },
+      { id: second.id, name: 'users', size: 0 }
+    ])
+    const closing = first.close()
+    assert.deepEqual(await listMemoryCaches(), [{ id: second.id, name: 'users', size: 0 }])
+    await closing
+  })
+
   test('await using closes memory caches on normal and exceptional scope exit', async () => {
     let disposed: Cache
     {
@@ -105,7 +143,41 @@ describe('cache', () => {
     })
   })
 
+  test('metadata reads respect stale and expired deadlines', async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: 100 })
+    await using cache = createCache<number>()
+    await cache.set('key', 1, { ttl: 100, staleTtl: 100, metadata: false })
+    t.mock.timers.tick(100)
+    assert.equal(await cache.getMetadata('key'), undefined)
+    assert.equal(await cache.getMetadata('key', { allowStale: true }), false)
+    t.mock.timers.tick(100)
+    await cache.updateMetadata('key', true)
+    assert.equal(await cache.getMetadata('key', { allowStale: true }), undefined)
+  })
+
   for (const mode of ['local', 'messagePort', 'threadId']) {
+    test(`${mode}: metadata updates preserve the value, deadlines and descendants`, async t => {
+      const cache = await openCache(t, mode)
+      await cache.updateMetadata('missing', 1)
+      assert.equal(await cache.get('missing'), undefined)
+      await cache.set('root', 1, { metadata: { revision: 1 }, ttl: 60000, tags: ['red'] })
+      await cache.set('child', 2, { parentIds: ['root'] })
+      const before = await cache.get('root')
+      assert.deepEqual(before?.metadata, { revision: 1 })
+      await cache.updateMetadata('root', { revision: 2 })
+      assert.deepEqual(await cache.getMetadata('root'), { revision: 2 })
+      const expected = { ...before, metadata: { revision: 2 } }
+      assert.deepEqual(await cache.get('root'), expected)
+      assert.deepEqual(await cache.listByTags(['red'], { withValues: true }), [expected])
+      assert.deepEqual(await cache.children('root'), ['child'])
+      await cache.updateMetadata('root', undefined)
+      assert.equal(await cache.getMetadata('root'), undefined)
+      await cache.updateMetadata('root', null)
+      assert.equal(await cache.getMetadata('root'), null)
+      await cache.set('root', 3)
+      assert.equal(await cache.getMetadata('root'), undefined)
+    })
+
     test(`${mode}: invalid names reject before invalidating descendants`, async t => {
       const cache = await openCache(t, mode)
       await cache.set('root', 1)

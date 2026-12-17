@@ -6,6 +6,7 @@ import {
   Protocol,
   createWorkerCache,
   createWorkerServer,
+  listMemoryCaches,
   type Entry,
   type Cache
 } from '@platformatic/memoria'
@@ -33,6 +34,25 @@ const numberSchema = {
     }
   }
 }
+
+test('metadata bypasses the value codec and reports malformed payloads', async t => {
+  const driver = mockDriver(t)
+  await using cache = await createValkeyCache({ prefix: 'data', serializer: serialize, deserializer: () => assert.fail() })
+  const entry = storedEntry('a', 1)
+  entry.metadata = { version: 1 }
+  driver.entries.set('data:v2:entry::{a}', entry)
+  assert.deepEqual(await cache.getMetadata('a'), entry.metadata)
+  entry.staleAt = 1
+  assert.equal(await cache.getMetadata('a'), undefined)
+  assert.deepEqual(await cache.getMetadata('a', { allowStale: true }), entry.metadata)
+
+  const invalid = { code: 'MEMORIA_SERIALIZATION_FAILED' }
+  const cyclic: unknown[] = []
+  cyclic.push(cyclic)
+  await assert.rejects(cache.updateMetadata('a', cyclic), invalid)
+  t.mock.method(driver.clients[0], 'hmgetBuffer', async () => [Buffer.from([0xd9]), null, null])
+  await assert.rejects(cache.getMetadata('a'), invalid)
+})
 
 describe('schema validation', () => {
   test('invalid schemas reject construction', () => {
@@ -554,6 +574,18 @@ describe('lifecycle', () => {
 })
 
 describe('internal-cache', () => {
+  test('discovery hides implicit copies and respects supplied memory caches', async t => {
+    mockDriver(t)
+    await using supplied = new MemoryCache<Entry>({ name: 'supplied' })
+    const before = await listMemoryCaches()
+    await using implicit = await createValkeyCache({ prefix: 'implicit' })
+    await using borrowed = await createValkeyCache({ prefix: 'borrowed', cache: supplied })
+    await implicit.get('missing')
+    await borrowed.get('missing')
+    assert.ok(before.some(cache => cache.id === supplied.id))
+    assert.deepEqual(await listMemoryCaches(), before)
+  })
+
   test('slow internal fills do not serialize unrelated reads or survive invalidation', async t => {
     const driver = mockDriver(t)
     const internal = new MemoryCache<Entry<number>>()

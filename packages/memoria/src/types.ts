@@ -1,5 +1,5 @@
-import type { MessagePort, Transferable } from 'node:worker_threads'
 import type { StandardSchemaV1 } from '@standard-schema/spec'
+import type { MessagePort, Transferable } from 'node:worker_threads'
 import type { Protocol } from './shared.ts'
 
 export type Unsubscribe = () => void
@@ -27,6 +27,7 @@ export type TagFilter = readonly (string | readonly string[])[]
 export interface Entry<T = unknown> {
   id: string
   value: T
+  metadata?: unknown
   parentIds: string[]
   tags: string[]
   createdAt: number
@@ -40,6 +41,7 @@ export interface GetOptions {
 }
 
 export interface SetOptions {
+  metadata?: unknown
   parentIds?: readonly string[]
   tags?: readonly string[]
   ttl?: number
@@ -85,10 +87,28 @@ export interface DeleteOperation {
   key: string
 }
 
+export interface DeleteByTagsOperation {
+  type: typeof Protocol.DELETE_BY_TAGS
+  tags: TagFilter
+  internalTag?: string
+}
+
 export interface UpdateValidityOperation {
   type: typeof Protocol.UPDATE_VALIDITY
   key: string
   expiresAt: number | null
+}
+
+export interface GetMetadataOperation {
+  type: typeof Protocol.GET_METADATA
+  key: string
+  options?: GetOptions
+}
+
+export interface UpdateMetadataOperation {
+  type: typeof Protocol.UPDATE_METADATA
+  key: string
+  metadata: unknown
 }
 
 export interface ListOperation {
@@ -122,7 +142,10 @@ export type Operation<T = unknown> =
 
     | GetOperation
     | SetOperation<T>
+    | GetMetadataOperation
+    | UpdateMetadataOperation
     | DeleteOperation
+    | DeleteByTagsOperation
     | UpdateValidityOperation
     | ListOperation
     | ListByTagsOperation
@@ -130,14 +153,17 @@ export type Operation<T = unknown> =
 
 export type Response<T, O extends Operation<T>> = O extends GetOperation
   ? Entry<T> | undefined
-  : O extends ListOperation | ListByTagsOperation | ChildrenOperation
-    ? ListItem<T, O['options']>[]
-    : void
+  : O extends GetMetadataOperation
+    ? unknown
+    : O extends ListOperation | ListByTagsOperation | ChildrenOperation
+      ? ListItem<T, O['options']>[]
+      : void
 
 export interface Request<T = unknown> {
   type: string
   key?: string
   value?: T
+  metadata?: unknown
   options?: GetOptions & SetOptions & ChildrenIteratorOptions
   tags?: TagFilter
   expiresAt?: number | null
@@ -166,10 +192,16 @@ export interface Cache<T = unknown> {
   readonly id: string
   readonly status: LifecycleStatus
 
+  namespace<V = T> (name: string, defaults?: NamespaceDefaults): Cache<V>
+  ref (id: string): string
+  belongsTo (id: string): boolean
   get (key: string, options?: GetOptions): Promise<Entry<T> | undefined>
   set (key: string, value: T, options?: SetOptions): Promise<void>
   delete (key: string): Promise<void>
+  deleteByTags (tags: TagFilter): Promise<void>
   updateValidity (key: string, expiresAt: number | null): Promise<void>
+  getMetadata (key: string, options?: GetOptions): Promise<unknown>
+  updateMetadata (key: string, metadata: unknown): Promise<void>
   list<O extends BaseListOptions = {}> (options?: O): Promise<ListItem<T, O>[]>
   listByTags<O extends BaseListOptions = {}> (tags: TagFilter, options?: O): Promise<ListItem<T, O>[]>
   children<O extends ChildrenOptions = {}> (key: string, options?: O): Promise<ListItem<T, O>[]>
@@ -198,11 +230,32 @@ export interface Server {
   [Symbol.asyncDispose] (): Promise<void>
 }
 
+export interface NamespaceMapping {
+  namespace: string
+  id: string
+}
+
+export interface NamespaceOptions {
+  formatter?: (namespace: string, id: string) => string
+  mapper?: (id: string) => NamespaceMapping | undefined
+}
+
+export type NamespaceDefaults = Pick<SetOptions, 'ttl' | 'staleTtl' | 'metadata'>
+
 export interface CacheOptions<T = unknown> {
   schema?: StandardSchemaV1<NoInfer<T>, T>
+  namespace?: NamespaceOptions
+}
+
+export interface MemoryCacheInfo {
+  id: string
+  name?: string
+  size: number
 }
 
 export interface MemoryCacheOptions<T = unknown> extends CacheOptions<T> {
+  name?: string
+  discoverable?: boolean
   ttl?: number
   staleTtl?: number
   maxEntries?: number

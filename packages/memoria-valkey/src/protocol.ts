@@ -1,7 +1,7 @@
 import { isValidName } from '@platformatic/memoria/validators'
 
 export interface PeerEvent {
-  type: 'create' | 'update' | 'delete' | 'updateValidity'
+  type: 'create' | 'update' | 'delete' | 'updateValidity' | 'updateMetadata'
   id: string
   source: string
 }
@@ -56,7 +56,7 @@ export function decodeEvent (payload: Buffer, self: string): PeerEvent | undefin
     envelope.sender !== self &&
     isValidName(event?.id) &&
     typeof event.source === 'string' &&
-    ['create', 'update', 'delete', 'updateValidity'].includes(event.type)
+    ['create', 'update', 'delete', 'updateValidity', 'updateMetadata'].includes(event.type)
   ) {
     return event
   }

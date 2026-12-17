@@ -64,6 +64,7 @@ See the [root schema examples](../../README.md#validate-cached-values) for Zod, 
 interface Entry<T = unknown> {
   id: string
   value: T
+  metadata?: unknown
   parentIds: string[]
   tags: string[]
   createdAt: number
@@ -86,15 +87,59 @@ Use ordinary JavaScript objects, arrays, and primitive values in both memory and
 | `get(id, options?: GetOptions)`        | Returns `Entry<T>` or `undefined`. Stale entries require `allowStale: true`; expired entries are never returned.                        |
 | `set(id, value, options?: SetOptions)` | Creates or fully replaces an entry and invalidates its descendants. Omitted parents and tags are dropped.                               |
 | `delete(id)`                           | Removes the entry and descendants. Missing IDs and virtual parents are supported.                                                       |
+| `deleteByTags(tags)`                   | Removes entries matching the same filter as `listByTags()` and their descendants. Returns `Promise<void>`.                              |
 | `updateValidity(id, expiresAt)`        | Changes expiration without rewriting the value. Accepts an absolute safe integer timestamp or `null`. Does nothing for a missing entry. |
 
-All methods return promises. `SetOptions` accepts `parentIds?: readonly string[]`, `tags?: readonly string[]`, `ttl?: number`, and `staleTtl?: number`.
+All methods return promises. `SetOptions` accepts `metadata?: unknown`, `parentIds?: readonly string[]`, `tags?: readonly string[]`, `ttl?: number`, and `staleTtl?: number`.
 
 Parent IDs and tags are deduplicated. Self-parents are ignored; cycles and multiple parents are supported. Deleting any parent invalidates its descendants. Tags create no dependency.
 
 `ttl` is the fresh duration and `staleTtl` is the additional stale duration, both in non-negative safe integer milliseconds. Each falls back independently to the cache default. `ttl: 0` requests persistence, subject to existing parent deadlines.
 
 A newly created parent bounds entries that already name it. Lowering expiration propagates to descendants that would outlive it. Raising expiration is capped by parents and never extends descendants. Validity updates leave `createdAt`, `updatedAt`, and `staleAt` unchanged. Expiration itself does not cascade.
+
+### Namespaces
+
+`cache.namespace<T>(name, { ttl, staleTtl, metadata })` returns a `Cache<T>` view of the same backend. All defaults are optional. A write can override the view's TTLs, which otherwise fall back to the root cache.
+
+```ts
+await using cache = createCache()
+const users = cache.namespace<string>('users', { ttl: 60000, metadata: { entity: 'user' } })
+const pages = cache.namespace<string>('pages')
+
+await users.set('42', 'Ada', { metadata: { source: 'import' } })
+await users.getMetadata('42') // { entity: 'user', source: 'import' }
+await pages.set('home', 'Welcome, Ada', { parentIds: [users.ref('42')], tags: ['public'] })
+await cache.get('users/42') // Same entry as users.get('42'), with its absolute ID.
+await users.list() // ['42']
+users.belongsTo('users/42') // true
+await users.delete('42') // Also invalidates pages/home.
+```
+
+`set()` uses the view's default metadata when the write omits it or passes `undefined`. If both values are plain objects, `set()` merges their top-level properties, with the write taking precedence. Otherwise the supplied value replaces the default, including `null`. Root writes ignore view defaults. `updateMetadata()` replaces metadata outright, and `undefined` removes it.
+
+Views accept and return local IDs. `ref(id)` builds an absolute ID and `belongsTo(absoluteId)` checks the mapping without reading storage. Parent IDs and public tags are always absolute. Listings and iterators select entries in the view before pagination. Recursive child traversal can cross other namespaces to reach matching descendants.
+
+The default formatter joins the name and ID with `/`. The mapper splits at the first slash, so `client:users/profile/42` has namespace `client:users` and local ID `profile/42`.
+
+To customize the format, pass `namespace.formatter(name, id)` and `namespace.mapper(absoluteId)` when creating the client. The mapper must reverse the formatter, returning `{ namespace, id }` or `undefined` for unscoped IDs. Writes through the root also use the mapper.
+
+Configure compatible mappings on clients sharing a backend. `WorkerCache` sends absolute IDs and internal tags, so the worker server needs no mapping functions. Views share the root's schema, lifecycle and discovery record. Calling `namespace()` on a view selects a sibling. Close the root to release resources.
+
+### Application metadata
+
+Metadata has type `unknown`. Narrow it before accessing its properties.
+
+```ts
+await using cache = createCache<string>()
+await cache.set('page', 'Welcome', { metadata: { revision: 1 } })
+await cache.updateMetadata('page', { revision: 2 })
+const metadata = await cache.getMetadata('page') // { revision: 2 }
+```
+
+`get()` and listings with `withValues: true` include `entry.metadata` when present. `getMetadata(id, options)` follows the same `allowStale` rules as `get()` and returns `undefined` if the entry or its metadata is unavailable.
+
+`updateMetadata(id, metadata)` replaces the metadata without changing the value, timestamps, deadlines, tags or descendants. Missing and expired entries are ignored. Pass `undefined` to clear metadata. A full `set()` also clears omitted metadata. Neither metadata method validates the value. Treat metadata objects as immutable: memory stores them by reference, and workers require structured-cloneable data.
 
 ### Listing and iterating
 
@@ -125,6 +170,8 @@ for await (const entry of cache.listByTagsIterator(['public', ['user', 'profile'
 ```
 
 `TagFilter` is `readonly (string | readonly string[])[]`: outer items are alternatives; an inner array requires every tag. An empty group or filter matches nothing.
+
+`await users.deleteByTags(['inactive', ['trial', 'expired']])` selects entries in `users` tagged `inactive` or tagged both `trial` and `expired`. Deletion cascades to descendants even in other namespaces. The operation collects matching IDs before deleting them and is not atomic.
 
 Results are ordered by `updatedAt`, oldest first. Recursive children are ordered within each level. Iterators request pages without retaining a backend cursor. Concurrent changes can cause skipped or repeated items. Listings are not snapshots.
 
@@ -161,8 +208,12 @@ When borrowing, close the server before closing its cache. Closing a `WorkerCach
 
 `new MemoryCache<T>(options?: MemoryCacheOptions<T>)` creates a ready in-memory cache. Prefer `createCache()` or its alias `createMemoryCache()`. All accept the optional `schema` above.
 
+`await listMemoryCaches()` returns `{ id, name, size }` for each discoverable memory cache in the current thread. Names need not be unique. Size includes stale entries but excludes expired ones. Closing a cache unregisters it immediately. The registry holds only weak references. Implicit Valkey copies are hidden; a supplied memory cache keeps its own discovery settings.
+
 | Option                 | Default   | Meaning                                                                                   |
 | ---------------------- | --------- | ----------------------------------------------------------------------------------------- |
+| `name`                 | Unset     | Optional display name for discovery.                                                      |
+| `discoverable`         | `true`    | Include this cache in `listMemoryCaches()`.                                               |
 | `ttl`                  | `0`       | Fresh duration in milliseconds.                                                           |
 | `staleTtl`             | `0`       | Additional stale duration in milliseconds.                                                |
 | `maxEntries`           | Unlimited | Reject a new ID with `MEMORIA_FULL` if reclaiming expired entries does not free capacity. |
