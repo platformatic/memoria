@@ -125,7 +125,7 @@ export class NamespacedCache<T = unknown> implements Cache<T> {
     return entry && this.#local(entry)
   }
 
-  async set (id: string, value: T, options?: SetOptions): Promise<void> {
+  set (id: string, value: T, options?: SetOptions): Promise<void> {
     const defaults = this.#defaults.metadata
     let metadata = options?.metadata
     if (metadata === undefined) {
@@ -142,24 +142,24 @@ export class NamespacedCache<T = unknown> implements Cache<T> {
     })
   }
 
-  async delete (id: string): Promise<void> {
+  delete (id: string): Promise<void> {
     return this.#root.delete(this.ref(id))
   }
 
-  async deleteByTags (tags: TagFilter): Promise<void> {
+  deleteByTags (tags: TagFilter): Promise<void> {
     // Keep absolute IDs on the backend, even if several IDs map to the same local name.
     return this.#root.deleteByTags(this.#filter(tags), this.#tag)
   }
 
-  async updateValidity (id: string, at: number | null): Promise<void> {
+  updateValidity (id: string, at: number | null): Promise<void> {
     return this.#root.updateValidity(this.ref(id), at)
   }
 
-  async getMetadata (id: string, options?: GetOptions): Promise<unknown> {
+  getMetadata (id: string, options?: GetOptions): Promise<unknown> {
     return this.#root.getMetadata(this.ref(id), options)
   }
 
-  async updateMetadata (id: string, metadata: unknown): Promise<void> {
+  updateMetadata (id: string, metadata: unknown): Promise<void> {
     return this.#root.updateMetadata(this.ref(id), metadata)
   }
 
@@ -167,11 +167,11 @@ export class NamespacedCache<T = unknown> implements Cache<T> {
     return this.#page(this.#root.listByTags([[this.#tag]], this.#scoped(options)))
   }
 
-  async listByTags<O extends BaseListOptions = {}> (tags: TagFilter, options?: O): Promise<ListItem<T, O>[]> {
+  listByTags<O extends BaseListOptions = {}> (tags: TagFilter, options?: O): Promise<ListItem<T, O>[]> {
     return this.#page(this.#root.listByTags(this.#filter(tags), this.#scoped(options)))
   }
 
-  async children<O extends ChildrenOptions = {}> (id: string, options?: O): Promise<ListItem<T, O>[]> {
+  children<O extends ChildrenOptions = {}> (id: string, options?: O): Promise<ListItem<T, O>[]> {
     return this.#page(this.#root.children(this.ref(id), this.#scoped(options)))
   }
 
@@ -199,10 +199,12 @@ export class NamespacedCache<T = unknown> implements Cache<T> {
 
   #filter (tags: TagFilter): TagFilter {
     validateTagFilter(tags)
-    return tags.map(group => {
+    const filter: string[][] = []
+    for (const group of tags) {
       const keys = typeof group === 'string' ? [group] : group
-      return keys.length ? [this.#tag, ...keys] : []
-    })
+      filter.push(keys.length ? [this.#tag, ...keys] : [])
+    }
+    return filter
   }
 
   #scoped<O extends object> (options?: O): O {
@@ -220,7 +222,11 @@ export class NamespacedCache<T = unknown> implements Cache<T> {
 
   async #page<I extends string | Entry<T>> (items: Promise<I[]>): Promise<I[]> {
     const entries = await items
-    return entries.map(item => this.#local(item))
+    const local: I[] = []
+    for (const item of entries) {
+      local.push(this.#local(item))
+    }
+    return local
   }
 
   async * #iterate<I extends string | Entry<T>> (items: AsyncIterable<I>): AsyncIterableIterator<I> {

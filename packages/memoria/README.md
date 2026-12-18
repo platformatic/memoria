@@ -126,6 +126,8 @@ To customize the format, pass `namespace.formatter(name, id)` and `namespace.map
 
 Configure compatible mappings on clients sharing a backend. `WorkerCache` sends absolute IDs and internal tags, so the worker server needs no mapping functions. Views share the root's schema, lifecycle and discovery record. Calling `namespace()` on a view selects a sibling. Close the root to release resources.
 
+Namespace methods that delegate directly to the root return its promise. Invalid local IDs, tag filters, or custom mappings can throw synchronously before delegation.
+
 ### Application metadata
 
 Metadata has type `unknown`. Narrow it before accessing its properties.
@@ -210,7 +212,7 @@ When borrowing, close the server before closing its cache. Closing a `WorkerCach
 
 `new MemoryCache<T>(options?: MemoryCacheOptions<T>)` creates a ready in-memory cache. Prefer `createCache()` or its alias `createMemoryCache()`. All accept the optional `schema` above.
 
-`await cache.listCaches()` returns `{ id, name, size }` for each discoverable memory cache in the current thread. Names need not be unique. Size includes stale entries but excludes expired ones. `await cache.pruneEmptyCaches()` removes discovery records for empty or collected caches and returns their IDs. It does not close live caches. Their next successful write registers them again. Closing a cache unregisters it immediately. The registry holds only weak references. Implicit Valkey copies are hidden; a supplied memory cache keeps its own discovery settings.
+`await cache.listCaches()` returns `{ id, name, size }` for each discoverable memory cache in the current thread. Names need not be unique. Size includes stale entries but excludes expired ones. `await cache.pruneEmptyCaches()` removes discovery records for empty caches and returns their IDs. It does not close live caches. Their next successful write registers them again. Closing a cache unregisters it immediately. The registry holds strong references: close discoverable caches when they are no longer needed, or prune them when empty. Implicit Valkey copies are hidden; a supplied memory cache keeps its own discovery settings.
 
 Both methods are available through a worker client and operate in the hosting cache's thread. Namespace views delegate discovery and pruning to their root; they do not restrict the results to the namespace. Worker clients return memory cache records or Valkey prefix records, depending on the hosted backend.
 

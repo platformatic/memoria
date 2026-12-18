@@ -71,8 +71,7 @@ export class Deadlines {
   }
 }
 
-const registry = new Map<string, WeakRef<MemoryCache>>()
-const cleanup = new FinalizationRegistry<string>(registry.delete.bind(registry))
+const registry = new Map<string, MemoryCache>()
 
 export class MemoryCache<T = unknown> implements Cache<T> {
   #id: string
@@ -112,17 +111,18 @@ export class MemoryCache<T = unknown> implements Cache<T> {
     this.#expirationCallback = this.#onExpirationTimer.bind(this)
 
     if (options.discoverable !== false) {
-      registry.set(this.#id, new WeakRef(this))
-      cleanup.register(this, this.#id, this)
+      registry.set(this.#id, this)
     }
   }
 
   async listCaches (): Promise<MemoryCacheInfo[]> {
     this.#assertReady()
     const now = Date.now()
-    return Array.from(registry.values(), ref => ref.deref())
-      .filter(cache => cache !== undefined)
-      .map(cache => cache.#info(now))
+    const caches: MemoryCacheInfo[] = []
+    for (const cache of registry.values()) {
+      caches.push(cache.#info(now))
+    }
+    return caches
   }
 
   async pruneEmptyCaches (): Promise<string[]> {
@@ -131,9 +131,8 @@ export class MemoryCache<T = unknown> implements Cache<T> {
     const removed: string[] = []
 
     // Drop discovery records, not live cache instances or their expired entries.
-    for (const [id, ref] of registry) {
-      const cache = ref.deref()
-      if (!cache || cache.#info(now).size === 0) {
+    for (const [id, cache] of registry) {
+      if (cache.#info(now).size === 0) {
         registry.delete(id)
         removed.push(id)
       }
@@ -358,7 +357,6 @@ export class MemoryCache<T = unknown> implements Cache<T> {
     if (!this.#closePromise) {
       this.#lifecycleStatus = 'closing'
       registry.delete(this.#id)
-      cleanup.unregister(this)
       clearTimeout(this.#timer)
 
       this.#closePromise = this.#closeResources()
@@ -421,7 +419,7 @@ export class MemoryCache<T = unknown> implements Cache<T> {
 
     // A successful write makes a pruned cache discoverable again, unless it is closing.
     if (this.#options.discoverable !== false && this.#lifecycleStatus === 'ready' && !registry.has(this.#id)) {
-      registry.set(this.#id, new WeakRef(this))
+      registry.set(this.#id, this)
     }
   }
 

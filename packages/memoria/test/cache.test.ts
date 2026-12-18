@@ -154,11 +154,12 @@ describe('cache', () => {
     ])
   })
 
-  test('memory discovery skips collected instances and pruning removes their records', async t => {
+  test('closing a pruned cache does not register it again', async () => {
     await using cache = createCache()
-    t.mock.method(WeakRef.prototype, 'deref', () => undefined)
-    assert.deepEqual(await cache.listCaches(), [])
-    assert.deepEqual(await cache.pruneEmptyCaches(), [cache.id])
+    await using observer = createCache({ discoverable: false })
+    assert.deepEqual(await observer.pruneEmptyCaches(), [cache.id])
+    await cache.close()
+    assert.deepEqual(await observer.listCaches(), [])
   })
 
   test('await using closes memory caches on normal and exceptional scope exit', async () => {

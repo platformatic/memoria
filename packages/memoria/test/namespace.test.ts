@@ -118,6 +118,30 @@ test('closing the root drains a pending namespace deletion', async () => {
   await Promise.all([users.deleteByTags(['active']), root.close()])
 })
 
+test('namespace delegates return backend promises and validate inputs synchronously', async t => {
+  await using root = createCache()
+  const users = root.namespace('users')
+  const pending = Promise.resolve()
+  for (const method of ['set', 'delete', 'deleteByTags', 'updateValidity', 'getMetadata', 'updateMetadata'] as const) {
+    t.mock.method(root, method, () => pending)
+  }
+
+  assert.equal(users.set('1', 42), pending)
+  assert.equal(users.delete('1'), pending)
+  assert.equal(users.deleteByTags(['active']), pending)
+  assert.equal(users.updateValidity('1', null), pending)
+  assert.equal(users.getMetadata('1'), pending)
+  assert.equal(users.updateMetadata('1', {}), pending)
+
+  assert.throws(() => users.set('', 42), { code: 'MEMORIA_INVALID_OPTIONS' })
+  assert.throws(() => users.delete(''), { code: 'MEMORIA_INVALID_OPTIONS' })
+  assert.throws(() => users.deleteByTags(['::private']), { code: 'MEMORIA_INVALID_OPTIONS' })
+  assert.throws(() => users.updateValidity('', null), { code: 'MEMORIA_INVALID_OPTIONS' })
+  assert.throws(() => users.getMetadata(''), { code: 'MEMORIA_INVALID_OPTIONS' })
+  assert.throws(() => users.updateMetadata('', {}), { code: 'MEMORIA_INVALID_OPTIONS' })
+  assert.throws(() => users.children(''), { code: 'MEMORIA_INVALID_OPTIONS' })
+})
+
 test('worker clients own the mapping even when the host uses a different convention', async () => {
   await using host = createCache({ namespace: { mapper: () => assert.fail('Unexpected server mapping') } })
   await using server = await createWorkerServer({ cache: host })
@@ -145,7 +169,7 @@ test('worker clients own the mapping even when the host uses a different convent
   const stored = await host.get('users:1')
   assert.deepEqual(stored?.tags, ['active'])
   assert.throws(() => users.ref('bad:id'), { code: 'MEMORIA_INVALID_OPTIONS' })
-  await assert.rejects(users.listByTags(['::namespace:users']), { code: 'MEMORIA_INVALID_OPTIONS' })
+  assert.throws(() => users.listByTags(['::namespace:users']), { code: 'MEMORIA_INVALID_OPTIONS' })
   await assert.rejects(host.namespace('users').list(), /Unexpected server mapping/)
 
   await users.deleteByTags(['active'])
