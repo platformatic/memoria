@@ -148,18 +148,21 @@ The cache exposes the full [core API](../memoria/README.md#cache-api), including
 ## Cache discovery
 
 ```ts
-import { listValkeyCaches, pruneEmptyValkeyCaches } from '@platformatic/memoria-valkey'
+import { createValkeyCache } from '@platformatic/memoria-valkey'
 
-const options = { connection: { host: '127.0.0.1', port: 6379 } }
-const caches = await listValkeyCaches(options) // [{ prefix: 'responses', size: 42 }]
-const removed = await pruneEmptyValkeyCaches(options) // ['old-responses']
+await using cache = await createValkeyCache({
+  prefix: 'responses',
+  connection: { host: '127.0.0.1', port: 6379 }
+})
+const caches = await cache.listCaches() // [{ prefix: 'responses', size: 42 }]
+const removed = await cache.pruneEmptyCaches() // ['old-responses']
 ```
 
-Both helpers accept `connection`, `nodes` and `cluster` and close their own connections. Each `set()` registers the prefix with `SADD memoria:v2:caches` after writing the entry and its indexes. Grant writers access to this shared key. Registration failures reject `set()` even though the entry has already been stored. Older prefixes appear on their next write.
+Both methods reuse the cache's internal connection and discover all registered prefixes on the same server or cluster. They are also available on a worker client when its server hosts a Valkey cache. Backends without discovery support reject these worker requests with `MEMORIA_UNSUPPORTED_OPERATION`. Each `set()` registers the prefix with `SADD memoria:v2:caches` after writing the entry and its indexes. Grant writers access to this shared key. Registration failures reject `set()` even though the entry has already been stored. Older prefixes appear on their next write.
 
-Listing uses `SMEMBERS` and pipelined `HLEN` reads. It counts each prefix once, excludes empty indexes and leaves the registry intact. Sizes reflect index fields and may include orphan references. Closing a client does not remove its prefix.
+Listing uses `SMEMBERS` and concurrent `HLEN` reads. It counts each prefix once, excludes empty indexes and leaves the registry intact. Sizes reflect index fields and may include orphan references. Closing a client does not remove its prefix.
 
-After deletion or expiration, run `pruneEmptyValkeyCaches()` to remove empty prefixes with `SREM`. It rechecks each removed index and restores registrations for concurrent writes. Discovery is not a snapshot.
+After deletion or expiration, run `cache.pruneEmptyCaches()` to remove empty prefixes with `SREM`. It rechecks each removed index and restores registrations for concurrent writes. Discovery is not a snapshot.
 
 ## Application metadata
 

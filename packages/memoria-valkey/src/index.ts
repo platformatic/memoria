@@ -21,7 +21,8 @@ import {
   type TagFilter,
   type TaggedListOptions,
   type TraversalContext,
-  type Unsubscribe
+  type Unsubscribe,
+  type ValkeyCacheInfo
 } from '@platformatic/memoria'
 import {
   validateEntryNames,
@@ -31,10 +32,10 @@ import {
   validateValue
 } from '@platformatic/memoria/validators'
 import type { Cluster, Command, Redis } from 'iovalkey'
+import { forEach } from 'hwp'
 import type { Packr } from 'msgpackr'
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { registry, validateConnection } from './discovery.ts'
 import {
   childrenKey,
   decodeEvent,
@@ -56,10 +57,11 @@ import type {
   ValkeyCacheOptions
 } from './types.ts'
 
-export { listValkeyCaches, pruneEmptyValkeyCaches, type DiscoveryOptions, type ValkeyCacheInfo } from './discovery.ts'
+export type { ValkeyCacheInfo } from '@platformatic/memoria'
 export type { Deserializer, Serializer, Tracking, ValkeyCacheOptions } from './types.ts'
 
 const fields = ['id', 'parentIds', 'tags', 'createdAt', 'updatedAt', 'staleAt', 'expiresAt']
+const registry = 'memoria:v2:caches'
 
 function validateInterval (delay: number): void {
   if (!Number.isInteger(delay) || delay < 0 || delay > 2147483647) {
@@ -121,7 +123,11 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
     if (options.tracking !== undefined && !['auto', 'native', 'pubsub'].includes(options.tracking)) {
       throw new MemoriaError('The tracking option must be auto, native, or pubsub.', 'MEMORIA_INVALID_OPTIONS')
     }
-    validateConnection(options)
+    const { cluster, nodes, connection } = options
+    if ((cluster && !nodes) || nodes?.length === 0 || connection?.keyPrefix || cluster?.redisOptions?.keyPrefix) {
+      throw new MemoriaError('Use prefix for key names and supply nodes for cluster mode.', 'MEMORIA_INVALID_OPTIONS')
+    }
+
     this.#options = { ...options }
     this.#id = randomUUID()
     this.#status = 'ready'
@@ -216,15 +222,22 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
     try {
       // Collect IDs before deletion changes the indexes. Matches can share descendants.
       const ids = await this.#listByTags(tags, { internalTag, offset: 0, batchSize: Number.MAX_SAFE_INTEGER }) as string[]
-      let context: TraversalContext | undefined
-      for (const id of ids) {
-        context ??= this.#createTraversal(id, 'delete', this.id)
-        await this.#delete(id, context)
+      if (ids.length) {
+        await this.#deleteMany(ids, this.#createTraversal(ids[0], 'delete', this.id))
       }
     } finally {
       this.#requests.delete(promise)
       resolve()
     }
+  }
+
+  listCaches (): Promise<ValkeyCacheInfo[]> {
+    return this.#discover('list')
+  }
+
+  async pruneEmptyCaches (): Promise<string[]> {
+    const removed = await this.#discover('prune')
+    return removed.map(cache => cache.prefix)
   }
 
   async updateValidity (key: string, expiresAt: number | null): Promise<void> {
@@ -398,32 +411,6 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
     )
   }
 
-  // Prettier removes the space after the generator star required by Standard.
-  // prettier-ignore
-  async * #iterate<O extends IteratorOptions> (
-    page: (offset: number, limit: number) => Promise<ListItem<T, O>[]>,
-    options?: O
-  ): AsyncIterableIterator<ListItem<T, O>> {
-    const batchSize = options?.batchSize ?? 10
-    let offset = options?.offset ?? 0
-    if (!Number.isSafeInteger(batchSize) || batchSize <= 0 || !Number.isSafeInteger(offset) || offset < 0) {
-      throw new MemoriaError(
-        'The batchSize must be a positive safe integer, and the offset must be a non-negative safe integer.',
-        'MEMORIA_INVALID_OPTIONS'
-      )
-    }
-
-    // Track requests per page so abandoning an iterator does not hold the cache open.
-    while (true) {
-      const items = await page(offset, batchSize)
-      yield * items
-      if (items.length < batchSize) {
-        return
-      }
-      offset += items.length
-    }
-  }
-
   onDisconnect (listener: DisconnectListener): Unsubscribe {
     return this.#listen('disconnect', listener)
   }
@@ -434,16 +421,6 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
 
   onClose (listener: CloseListener): Unsubscribe {
     return this.#listen('close', listener)
-  }
-
-  #listen (event: string, listener: CloseListener | DisconnectListener | ReconnectListener): Unsubscribe {
-    if (this.#status !== 'reconnecting') {
-      this.#assertReady()
-    }
-    this.#events.on(event, listener)
-    return (): void => {
-      this.#events.off(event, listener)
-    }
   }
 
   [Symbol.asyncDispose] (): Promise<void> {
@@ -484,6 +461,91 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
     }
 
     return this.#startConnection()
+  }
+
+  async #discover (mode: 'list' | 'prune'): Promise<ValkeyCacheInfo[]> {
+    this.#assertReady()
+    const client = this.#assertConnected()
+    const request = Promise.withResolvers<void>()
+    this.#requests.add(request.promise)
+
+    let caches: ValkeyCacheInfo[]
+    try {
+      caches = await this.#readRegistry(client, mode)
+      this.#assertConnected(client)
+    } catch (cause) {
+      throw this.#commandError(cause)
+    } finally {
+      this.#requests.delete(request.promise)
+      request.resolve()
+    }
+    return caches
+  }
+
+  async #readRegistry (client: Client, mode: 'list' | 'prune'): Promise<ValkeyCacheInfo[]> {
+    const prefixes = await client.smembers(registry)
+    const results = await Promise.allSettled(prefixes.map(async (prefix): Promise<ValkeyCacheInfo | undefined> => {
+      const index = `${prefix}:v2:entries`
+      const size = await client.hlen(index)
+      if (mode === 'list') {
+        return size > 0 ? { prefix, size } : undefined
+      }
+
+      if (size > 0 || !await client.srem(registry, prefix)) {
+        return
+      }
+      // Restore the prefix if a writer registered it between HLEN and SREM.
+      if (await client.hlen(index)) {
+        await client.sadd(registry, prefix)
+        return
+      }
+      return { prefix, size }
+    }))
+
+    // Keep the owning cache open until all registry commands have settled.
+    const caches = results.map(result => {
+      if (result.status === 'rejected') {
+        throw result.reason
+      }
+      return result.value
+    })
+    return caches.filter(cache => cache !== undefined)
+  }
+
+  // Prettier removes the space after the generator star required by Standard.
+  // prettier-ignore
+  async * #iterate<O extends IteratorOptions> (
+    page: (offset: number, limit: number) => Promise<ListItem<T, O>[]>,
+    options?: O
+  ): AsyncIterableIterator<ListItem<T, O>> {
+    const batchSize = options?.batchSize ?? 10
+    let offset = options?.offset ?? 0
+    if (!Number.isSafeInteger(batchSize) || batchSize <= 0 || !Number.isSafeInteger(offset) || offset < 0) {
+      throw new MemoriaError(
+        'The batchSize must be a positive safe integer, and the offset must be a non-negative safe integer.',
+        'MEMORIA_INVALID_OPTIONS'
+      )
+    }
+
+    // Track requests per page so abandoning an iterator does not hold the cache open.
+    while (true) {
+      const items = await page(offset, batchSize)
+      yield * items
+      if (items.length < batchSize) {
+        return
+      }
+      offset += items.length
+    }
+  }
+
+  #listen (event: string, listener: CloseListener | DisconnectListener | ReconnectListener): Unsubscribe {
+    if (this.#status !== 'reconnecting') {
+      this.#assertReady()
+    }
+    this.#events.on(event, listener)
+    return (): void => {
+      this.#events.off(event, listener)
+    }
   }
 
   #startConnection (): Promise<void> {
@@ -745,22 +807,80 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
   }
 
   async #delete (id: string, context: TraversalContext): Promise<void> {
-    validateName(id, 'id')
-    if (context.visited.has(id)) {
-      return
+    await this.#deleteMany([id], context)
+  }
+
+  async #deleteMany (ids: string[], context: TraversalContext): Promise<void> {
+    const levels: string[][] = []
+    let candidates = ids
+
+    // Finish discovering the graph before concurrent deletions remove its indexes.
+    while (candidates.length) {
+      const level: string[] = []
+      for (const id of candidates) {
+        validateName(id, 'id')
+        if (!context.visited.has(id)) {
+          context.visited.add(id)
+          level.push(id)
+        }
+      }
+      if (!level.length) {
+        break
+      }
+      levels.push(level)
+      const children: string[] = []
+      await this.#concurrently(level, async (id): Promise<void> => {
+        const descendants = await this.#directChildren(id)
+        for (const child of descendants) {
+          children.push(child)
+        }
+      })
+      candidates = children
     }
-    context.visited.add(id)
-    for (const child of await this.#directChildren(id)) {
-      await this.#delete(child, context)
+
+    // Process deeper levels first with one concurrency budget, including cascades.
+    for (const level of levels.reverse()) {
+      await this.#concurrently(level, async (id): Promise<void> => {
+        const entry = await this.#read(id)
+        if (!entry) {
+          return
+        }
+        await this.#forget(entry)
+        if (context.reason !== 'replace' || context.target !== id) {
+          /* c8 ignore next - else */
+          await this.#publish({ type: 'delete', id, source: context.source ?? this.id })
+        }
+      })
     }
-    const entry = await this.#read(id)
-    if (!entry) {
-      return
+  }
+
+  async #concurrently (ids: string[], action: (id: string) => Promise<void>): Promise<void> {
+    let failure: unknown
+    let failed = false
+
+    // hwp's public types require an async iterable.
+    // Prettier removes the space after the generator star required by Standard.
+    // prettier-ignore
+    async function * pendingIds (): AsyncGenerator<string> {
+      yield * ids
     }
-    await this.#forget(entry)
-    if (context.reason !== 'replace' || context.target !== id) {
-      /* c8 ignore next - else */
-      await this.#publish({ type: 'delete', id, source: context.source ?? this.id })
+
+    // hwp can reject before its other tasks finish. Drain accepted work before returning.
+    await forEach(pendingIds(), async (id): Promise<void> => {
+      if (failed) {
+        return
+      }
+      try {
+        await action(id)
+      } catch (cause) {
+        if (!failed) {
+          failed = true
+          failure = cause
+        }
+      }
+    }, 16)
+    if (failed) {
+      throw failure
     }
   }
 

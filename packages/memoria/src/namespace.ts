@@ -76,6 +76,8 @@ export class NamespacedCache<T = unknown> implements Cache<T> {
   readonly onClose: Cache<T>['onClose']
   readonly onDisconnect: Cache<T>['onDisconnect']
   readonly onReconnect: Cache<T>['onReconnect']
+  readonly listCaches: Cache<T>['listCaches']
+  readonly pruneEmptyCaches: Cache<T>['pruneEmptyCaches']
 
   constructor (root: Cache, name: string, defaults: NamespaceDefaults = {}, options: NamespaceOptions = {}) {
     this.#root = root as Cache<T>
@@ -87,6 +89,8 @@ export class NamespacedCache<T = unknown> implements Cache<T> {
     this.onClose = root.onClose.bind(root)
     this.onDisconnect = root.onDisconnect?.bind(root)
     this.onReconnect = root.onReconnect?.bind(root)
+    this.listCaches = root.listCaches?.bind(root)
+    this.pruneEmptyCaches = root.pruneEmptyCaches?.bind(root)
   }
 
   get id (): string {

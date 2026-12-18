@@ -15,6 +15,7 @@ import {
 import type {
   BaseListOptions,
   Cache,
+  CacheInfo,
   ChildrenIteratorOptions,
   ChildrenOptions,
   CloseListener,
@@ -192,6 +193,18 @@ export class WorkerServer<T = unknown> implements Server {
           break
         case Protocol.DELETE_BY_TAGS:
           await this.#cache.deleteByTags(operation.tags, operation.internalTag)
+          break
+        case Protocol.LIST_CACHES:
+          if (!this.#cache.listCaches) {
+            throw new MemoriaError('The cache does not support discovery.', 'MEMORIA_UNSUPPORTED_OPERATION')
+          }
+          result = await this.#cache.listCaches()
+          break
+        case Protocol.PRUNE_EMPTY_CACHES:
+          if (!this.#cache.pruneEmptyCaches) {
+            throw new MemoriaError('The cache does not support pruning.', 'MEMORIA_UNSUPPORTED_OPERATION')
+          }
+          result = await this.#cache.pruneEmptyCaches()
           break
         case Protocol.UPDATE_VALIDITY:
           result = await this.#cache.updateValidity(operation.key, operation.expiresAt)
@@ -382,6 +395,14 @@ export class WorkerCache<T = unknown> implements Cache<T> {
     return this.#request({ type: Protocol.DELETE, key })
   }
 
+  listCaches (): Promise<CacheInfo[]> {
+    return this.#request({ type: Protocol.LIST_CACHES })
+  }
+
+  pruneEmptyCaches (): Promise<string[]> {
+    return this.#request({ type: Protocol.PRUNE_EMPTY_CACHES })
+  }
+
   deleteByTags (tags: TagFilter, internalTag?: string): Promise<void> {
     return this.#request({ type: Protocol.DELETE_BY_TAGS, tags, internalTag })
   }
@@ -451,61 +472,6 @@ export class WorkerCache<T = unknown> implements Cache<T> {
     )
   }
 
-  // Correlate each wire request with its response and keep the port alive until it settles.
-  async #request<O extends Operation<T>> (operation: O): Promise<Response<T, O>> {
-    this.#assertReady()
-
-    const id = ++this.#sequence
-    const pending: Pending = Promise.withResolvers<unknown>()
-    this.#pending.set(id, pending)
-    // Disconnection can reject the response while asynchronous input validation is still running.
-    pending.promise.catch((): void => {})
-    const request = Promise.withResolvers<void>()
-    this.#requests.add(request.promise)
-    this.#port!.ref()
-
-    try {
-      if (operation.type === Protocol.SET && this.#options.schema) {
-        operation.value = await validateValue(this.#options.schema, operation.value)
-      }
-      if (this.#pending.has(id)) {
-        if (this.#options.requestTimeout !== undefined) {
-          pending.timer = setTimeout(
-            (): void => this.#settle(id, 'reject', new MemoriaError('The request timed out.', 'MEMORIA_TIMEOUT')),
-            this.#options.requestTimeout
-          )
-        }
-        this.#send({ ...operation, id, source: this.id })
-      }
-    } catch (cause) {
-      this.#settle(id, 'reject', cause)
-    }
-
-    try {
-      const response = await pending.promise
-      // Metadata can have any shape and is independent of the value schema.
-      if (operation.type === Protocol.GET_METADATA) {
-        return response as Response<T, O>
-      }
-      const result = response as Entry<T> | (string | Entry<T>)[] | undefined
-      if (this.#options.schema) {
-        if (Array.isArray(result)) {
-          for (const entry of result) {
-            if (typeof entry !== 'string') {
-              entry.value = await validateValue(this.#options.schema, entry.value)
-            }
-          }
-        } else if (result !== undefined) {
-          result.value = await validateValue(this.#options.schema, result.value)
-        }
-      }
-      return result as Response<T, O>
-    } finally {
-      this.#requests.delete(request.promise)
-      request.resolve()
-    }
-  }
-
   onDisconnect (listener: DisconnectListener): Unsubscribe {
     return this.#listen('disconnect', listener)
   }
@@ -516,16 +482,6 @@ export class WorkerCache<T = unknown> implements Cache<T> {
 
   onClose (listener: CloseListener): Unsubscribe {
     return this.#listen('close', listener)
-  }
-
-  #listen (event: string, listener: CloseListener | DisconnectListener | ReconnectListener): Unsubscribe {
-    if (this.#status !== 'reconnecting') {
-      this.#assertReady()
-    }
-    this.#events.on(event, listener)
-    return (): void => {
-      this.#events.off(event, listener)
-    }
   }
 
   [Symbol.asyncDispose] (): Promise<void> {
@@ -566,6 +522,75 @@ export class WorkerCache<T = unknown> implements Cache<T> {
       this.#connecting = undefined
     })
     return this.#connecting
+  }
+
+  // Correlate each wire request with its response and keep the port alive until it settles.
+  async #request<O extends Operation<T>> (operation: O): Promise<Response<T, O>> {
+    this.#assertReady()
+
+    const id = ++this.#sequence
+    const pending: Pending = Promise.withResolvers<unknown>()
+    this.#pending.set(id, pending)
+    // Disconnection can reject the response while asynchronous input validation is still running.
+    pending.promise.catch((): void => {})
+    const request = Promise.withResolvers<void>()
+    this.#requests.add(request.promise)
+    this.#port!.ref()
+
+    try {
+      if (operation.type === Protocol.SET && this.#options.schema) {
+        operation.value = await validateValue(this.#options.schema, operation.value)
+      }
+      if (this.#pending.has(id)) {
+        if (this.#options.requestTimeout !== undefined) {
+          pending.timer = setTimeout(
+            (): void => this.#settle(id, 'reject', new MemoriaError('The request timed out.', 'MEMORIA_TIMEOUT')),
+            this.#options.requestTimeout
+          )
+        }
+        this.#send({ ...operation, id, source: this.id })
+      }
+    } catch (cause) {
+      this.#settle(id, 'reject', cause)
+    }
+
+    try {
+      const response = await pending.promise
+      // Metadata and discovery results are independent of the value schema.
+      if (
+        operation.type === Protocol.GET_METADATA ||
+        operation.type === Protocol.LIST_CACHES ||
+        operation.type === Protocol.PRUNE_EMPTY_CACHES
+      ) {
+        return response as Response<T, O>
+      }
+      const result = response as Entry<T> | (string | Entry<T>)[] | undefined
+      if (this.#options.schema) {
+        if (Array.isArray(result)) {
+          for (const entry of result) {
+            if (typeof entry !== 'string') {
+              entry.value = await validateValue(this.#options.schema, entry.value)
+            }
+          }
+        } else if (result !== undefined) {
+          result.value = await validateValue(this.#options.schema, result.value)
+        }
+      }
+      return result as Response<T, O>
+    } finally {
+      this.#requests.delete(request.promise)
+      request.resolve()
+    }
+  }
+
+  #listen (event: string, listener: CloseListener | DisconnectListener | ReconnectListener): Unsubscribe {
+    if (this.#status !== 'reconnecting') {
+      this.#assertReady()
+    }
+    this.#events.on(event, listener)
+    return (): void => {
+      this.#events.off(event, listener)
+    }
   }
 
   async #handshake (): Promise<void> {

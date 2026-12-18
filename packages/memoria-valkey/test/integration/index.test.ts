@@ -5,8 +5,6 @@ import { test, type TestContext, after, before, describe } from 'node:test'
 import { type Cache, Protocol, createWorkerCache, createWorkerServer } from '@platformatic/memoria'
 import {
   createValkeyCache,
-  listValkeyCaches,
-  pruneEmptyValkeyCaches,
   ValkeyCache,
   type ValkeyCacheOptions
 } from '../../src/index.ts'
@@ -80,17 +78,17 @@ for (const cluster of [false, true]) {
     await Promise.all([first.set('a', 1), second.set('b', 2)])
     await first.set('a', 3)
     await first.close()
-    const active = await listValkeyCaches(config)
+    const active = await second.listCaches()
     assert.deepEqual(active.filter(cache => cache.prefix === prefix), [{ prefix, size: 2 }])
 
     await second.delete('a')
     await second.updateValidity('b', 0)
-    const empty = await listValkeyCaches(config)
+    const empty = await second.listCaches()
     assert.ok(!empty.some(cache => cache.prefix === prefix))
-    const removed = await pruneEmptyValkeyCaches(config)
+    const removed = await second.pruneEmptyCaches()
     assert.ok(removed.includes(prefix))
     await second.set('c', 4)
-    const restored = await listValkeyCaches(config)
+    const restored = await second.listCaches()
     assert.deepEqual(restored.find(cache => cache.prefix === prefix), { prefix, size: 1 })
     await second.delete('c')
   })

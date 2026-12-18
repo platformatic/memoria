@@ -13,6 +13,7 @@ export interface Deadline {
 
 export interface TraversalContext {
   visited: Set<string>
+  processed?: number
   target: string
   reason: 'delete' | 'replace' | 'expire' | 'limit' | 'children'
   source?: string
@@ -87,6 +88,21 @@ export interface DeleteOperation {
   key: string
 }
 
+export interface ListCachesOperation {
+  type: typeof Protocol.LIST_CACHES
+}
+
+export interface PruneEmptyCachesOperation {
+  type: typeof Protocol.PRUNE_EMPTY_CACHES
+}
+
+export interface ValkeyCacheInfo {
+  prefix: string
+  size: number
+}
+
+export type CacheInfo = MemoryCacheInfo | ValkeyCacheInfo
+
 export interface DeleteByTagsOperation {
   type: typeof Protocol.DELETE_BY_TAGS
   tags: TagFilter
@@ -145,19 +161,28 @@ export type Operation<T = unknown> =
     | GetMetadataOperation
     | UpdateMetadataOperation
     | DeleteOperation
+    | ListCachesOperation
+    | PruneEmptyCachesOperation
     | DeleteByTagsOperation
     | UpdateValidityOperation
     | ListOperation
     | ListByTagsOperation
     | ChildrenOperation
 
-export type Response<T, O extends Operation<T>> = O extends GetOperation
-  ? Entry<T> | undefined
-  : O extends GetMetadataOperation
-    ? unknown
-    : O extends ListOperation | ListByTagsOperation | ChildrenOperation
-      ? ListItem<T, O['options']>[]
-      : void
+interface OperationResults<T> {
+  [Protocol.GET]: Entry<T> | undefined
+  [Protocol.GET_METADATA]: unknown
+  [Protocol.LIST_CACHES]: CacheInfo[]
+  [Protocol.PRUNE_EMPTY_CACHES]: string[]
+}
+
+type NonListingResponse<T, Type extends Operation<T>['type']> =
+  Type extends keyof OperationResults<T> ? OperationResults<T>[Type] : void
+
+// Listing responses retain the caller's withValues option.
+export type Response<T, O extends Operation<T>> = O extends ListOperation | ListByTagsOperation | ChildrenOperation
+  ? ListItem<T, O['options']>[]
+  : NonListingResponse<T, O['type']>
 
 export interface Request<T = unknown> {
   type: string
@@ -218,8 +243,11 @@ export interface Cache<T = unknown> {
   onDisconnect? (listener: DisconnectListener): Unsubscribe
   onReconnect? (listener: ReconnectListener): Unsubscribe
   onClose (listener: CloseListener): Unsubscribe
+
   close (): Promise<void>
   [Symbol.asyncDispose] (): Promise<void>
+  listCaches (): Promise<CacheInfo[]>
+  pruneEmptyCaches (): Promise<string[]>
 }
 
 export interface Server {

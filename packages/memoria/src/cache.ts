@@ -1,6 +1,7 @@
 import { Heap } from 'mnemonist'
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
+import { setImmediate } from 'node:timers/promises'
 import { NamespacedCache, tagFor, type TaggedListOptions } from './namespace.ts'
 import { validateSchema, validateValue } from './schema.ts'
 import { isPublicTag, MemoriaError, validateEntryNames, validateName, validateTagFilter } from './shared.ts'
@@ -72,14 +73,6 @@ export class Deadlines {
 
 const registry = new Map<string, WeakRef<MemoryCache>>()
 const cleanup = new FinalizationRegistry<string>(registry.delete.bind(registry))
-const kInfo = Symbol('memoria.info')
-
-export async function listMemoryCaches (): Promise<MemoryCacheInfo[]> {
-  const now = Date.now()
-  return Array.from(registry.values(), ref => ref.deref())
-    .filter(cache => cache !== undefined)
-    .map(cache => cache[kInfo](now))
-}
 
 export class MemoryCache<T = unknown> implements Cache<T> {
   #id: string
@@ -124,17 +117,28 @@ export class MemoryCache<T = unknown> implements Cache<T> {
     }
   }
 
-  [kInfo] (now: number): MemoryCacheInfo {
-    // Only scan entries when expiration cleanup is behind the earliest deadline.
-    let size = this.#entries.size
-    if ((this.#deadlines.first?.at ?? Infinity) <= now) {
-      for (const entry of this.#entries.values()) {
-        if (this.#isExpired(entry, now)) {
-          size--
-        }
+  async listCaches (): Promise<MemoryCacheInfo[]> {
+    this.#assertReady()
+    const now = Date.now()
+    return Array.from(registry.values(), ref => ref.deref())
+      .filter(cache => cache !== undefined)
+      .map(cache => cache.#info(now))
+  }
+
+  async pruneEmptyCaches (): Promise<string[]> {
+    this.#assertReady()
+    const now = Date.now()
+    const removed: string[] = []
+
+    // Drop discovery records, not live cache instances or their expired entries.
+    for (const [id, ref] of registry) {
+      const cache = ref.deref()
+      if (!cache || cache.#info(now).size === 0) {
+        registry.delete(id)
+        removed.push(id)
       }
     }
-    return { id: this.#id, name: this.#options.name, size }
+    return removed
   }
 
   get id (): string {
@@ -375,6 +379,19 @@ export class MemoryCache<T = unknown> implements Cache<T> {
     return this.#closePromise
   }
 
+  #info (now: number): MemoryCacheInfo {
+    // Only scan entries when expiration cleanup is behind the earliest deadline.
+    let size = this.#entries.size
+    if ((this.#deadlines.first?.at ?? Infinity) <= now) {
+      for (const entry of this.#entries.values()) {
+        if (this.#isExpired(entry, now)) {
+          size--
+        }
+      }
+    }
+    return { id: this.#id, name: this.#options.name, size }
+  }
+
   async #closeResources (): Promise<void> {
     await Promise.allSettled(this.#requests)
 
@@ -401,6 +418,11 @@ export class MemoryCache<T = unknown> implements Cache<T> {
 
   #writeLocalEntry (entry: Entry<T>): void {
     this.#entries.set(entry.id, entry)
+
+    // A successful write makes a pruned cache discoverable again, unless it is closing.
+    if (this.#options.discoverable !== false && this.#lifecycleStatus === 'ready' && !registry.has(this.#id)) {
+      registry.set(this.#id, new WeakRef(this))
+    }
   }
 
   #deleteLocalEntry (id: string): void {
@@ -517,6 +539,12 @@ export class MemoryCache<T = unknown> implements Cache<T> {
       return
     }
     context.visited.add(id)
+
+    // Let timers and other requests run during large root selections and cascades.
+    context.processed = (context.processed ?? 0) + 1
+    if (context.processed % 128 === 0) {
+      await setImmediate()
+    }
 
     // Walk even when the parent has no entry. Expiration is per entry and never cascades.
     if (context.reason !== 'expire') {

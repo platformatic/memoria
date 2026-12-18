@@ -6,13 +6,13 @@ import {
   MemoryCache,
   WorkerServer,
   createWorkerCache,
+  createWorkerServer,
   type Cache,
   Deadlines,
   WorkerCache,
   Protocol,
   createCache,
   createMemoryCache,
-  listMemoryCaches,
   type Entry
 } from '../src/index.ts'
 import { attachPort } from './ports.ts'
@@ -20,6 +20,65 @@ import { isValidName } from '../src/validators.ts'
 import { setImmediate } from 'node:timers/promises'
 
 describe('cache', () => {
+  test('large tag deletions and cascades yield while close waits for completion', async () => {
+    for (const cascade of [false, true]) {
+      const cache = createCache()
+      await cache.set('root', 0, { tags: ['remove'] })
+      for (let i = 0; i < 300; i++) {
+        await cache.set(`entry-${i}`, i, cascade ? { parentIds: ['root'] } : { tags: ['remove'] })
+      }
+      let yielded = false
+      const turn = setImmediate().then(() => { yielded = true })
+      const deletion = cache.deleteByTags(['remove'])
+      const closing = cache.close()
+      await deletion
+      assert.equal(yielded, true)
+      await closing
+      await turn
+    }
+  })
+
+  test('worker discovery reports unsupported backends explicitly', async () => {
+    await using host = createCache()
+    Object.defineProperties(host, {
+      listCaches: { value: undefined },
+      pruneEmptyCaches: { value: undefined }
+    })
+    const view = host.namespace('users')
+    assert.equal(view.listCaches, undefined)
+    assert.equal(view.pruneEmptyCaches, undefined)
+    await using server = await createWorkerServer({ cache: host, name: 'unsupported-discovery' })
+    await using client = await createWorkerCache({ messagePort: attachPort('unsupported-discovery') })
+    assert.equal(server.status, 'ready')
+    await assert.rejects(client.listCaches(), { code: 'MEMORIA_UNSUPPORTED_OPERATION' })
+    await assert.rejects(client.pruneEmptyCaches(), { code: 'MEMORIA_UNSUPPORTED_OPERATION' })
+  })
+
+  test('worker discovery delegates to the host without applying the value schema', async () => {
+    const caches = [{ prefix: 'active', size: 2 }]
+    await using host = Object.assign(createCache(), {
+      listCaches: async () => caches,
+      pruneEmptyCaches: async () => ['empty']
+    })
+    await using server = await createWorkerServer({ cache: host, name: 'supported-discovery' })
+    await using client = await createWorkerCache({
+      messagePort: attachPort('supported-discovery'),
+      schema: {
+        '~standard': {
+          version: 1,
+          vendor: 'test',
+          validate: () => assert.fail('Discovery must not validate values.')
+        }
+      }
+    })
+    assert.equal(server.status, 'ready')
+    assert.deepEqual(await client.listCaches(), caches)
+    assert.deepEqual(await client.pruneEmptyCaches(), ['empty'])
+    const view = client.namespace('users')
+    assert.deepEqual(await view.listCaches(), caches)
+    assert.deepEqual(await view.pruneEmptyCaches(), ['empty'])
+  })
+
   test('deleteByTags validates the entire filter and deletes overlapping matches before close', async () => {
     await using cache = createCache()
     await cache.set('parent', 1, { tags: ['red', 'blue'] })
@@ -48,13 +107,58 @@ describe('cache', () => {
     await first.set('stale', 2, { ttl: 50, staleTtl: 100 })
     t.mock.timers.tick(100)
 
-    assert.deepEqual(await listMemoryCaches(), [
+    assert.deepEqual(await first.listCaches(), [
       { id: first.id, name: 'users', size: 1 },
       { id: second.id, name: 'users', size: 0 }
     ])
     const closing = first.close()
-    assert.deepEqual(await listMemoryCaches(), [{ id: second.id, name: 'users', size: 0 }])
+    assert.deepEqual(await second.listCaches(), [{ id: second.id, name: 'users', size: 0 }])
     await closing
+    await assert.rejects(first.listCaches(), { code: 'MEMORIA_CLOSED' })
+    await assert.rejects(first.pruneEmptyCaches(), { code: 'MEMORIA_CLOSED' })
+  })
+
+  test('memory discovery and pruning work through a worker and writes restore registrations', async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: 100 })
+    await using host = createCache({ discoverable: false })
+    await using active = createCache({ name: 'active', expirationResolution: 10000 })
+    await using expired = createCache({ name: 'expired', expirationResolution: 10000 })
+    await using empty = createCache({ name: 'empty' })
+    await active.set('stale', 1, { ttl: 50, staleTtl: 100 })
+    await expired.set('expired', 1, { ttl: 50 })
+    t.mock.timers.tick(100)
+    await using server = await createWorkerServer({ cache: host, name: 'memory-discovery' })
+    await using client = await createWorkerCache({ messagePort: attachPort('memory-discovery') })
+    assert.equal(server.status, 'ready')
+    assert.deepEqual(await client.listCaches(), [
+      { id: active.id, name: 'active', size: 1 },
+      { id: expired.id, name: 'expired', size: 0 },
+      { id: empty.id, name: 'empty', size: 0 }
+    ])
+    assert.deepEqual(await client.pruneEmptyCaches(), [expired.id, empty.id])
+    assert.equal(empty.status, 'ready')
+    assert.deepEqual(await active.pruneEmptyCaches(), [])
+    assert.deepEqual(await client.listCaches(), [{ id: active.id, name: 'active', size: 1 }])
+
+    await empty.set('new', 2)
+    assert.deepEqual(await host.listCaches(), [
+      { id: active.id, name: 'active', size: 1 },
+      { id: empty.id, name: 'empty', size: 1 }
+    ])
+    await active.delete('stale')
+    assert.deepEqual(await active.pruneEmptyCaches(), [active.id])
+    await active.set('new', 3)
+    assert.deepEqual(await active.listCaches(), [
+      { id: empty.id, name: 'empty', size: 1 },
+      { id: active.id, name: 'active', size: 1 }
+    ])
+  })
+
+  test('memory discovery skips collected instances and pruning removes their records', async t => {
+    await using cache = createCache()
+    t.mock.method(WeakRef.prototype, 'deref', () => undefined)
+    assert.deepEqual(await cache.listCaches(), [])
+    assert.deepEqual(await cache.pruneEmptyCaches(), [cache.id])
   })
 
   test('await using closes memory caches on normal and exceptional scope exit', async () => {

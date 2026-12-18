@@ -23,6 +23,7 @@
     "test:coverage": "c8 -c ../../test/config/c8-config.json node --test --test-reporter=cleaner-spec-reporter 'test/**/*.test.ts'"
   },
   "dependencies": {
+    "hwp": "^0.5.0",
     "iovalkey": "^0.4.0",
     "msgpackr": "^1.12.1"
   },

@@ -173,6 +173,8 @@ for await (const entry of cache.listByTagsIterator(['public', ['user', 'profile'
 
 `await users.deleteByTags(['inactive', ['trial', 'expired']])` selects entries in `users` tagged `inactive` or tagged both `trial` and `expired`. Deletion cascades to descendants even in other namespaces. The operation collects matching IDs before deleting them and is not atomic.
 
+Memory deletions yield to the event loop every 128 visited entries. Valkey discovers the dependency graph before removing entries and processes roots and descendants with concurrency limited to 16 entry operations.
+
 Results are ordered by `updatedAt`, oldest first. Recursive children are ordered within each level. Iterators request pages without retaining a backend cursor. Concurrent changes can cause skipped or repeated items. Listings are not snapshots.
 
 ## Lifecycle and ownership
@@ -208,12 +210,14 @@ When borrowing, close the server before closing its cache. Closing a `WorkerCach
 
 `new MemoryCache<T>(options?: MemoryCacheOptions<T>)` creates a ready in-memory cache. Prefer `createCache()` or its alias `createMemoryCache()`. All accept the optional `schema` above.
 
-`await listMemoryCaches()` returns `{ id, name, size }` for each discoverable memory cache in the current thread. Names need not be unique. Size includes stale entries but excludes expired ones. Closing a cache unregisters it immediately. The registry holds only weak references. Implicit Valkey copies are hidden; a supplied memory cache keeps its own discovery settings.
+`await cache.listCaches()` returns `{ id, name, size }` for each discoverable memory cache in the current thread. Names need not be unique. Size includes stale entries but excludes expired ones. `await cache.pruneEmptyCaches()` removes discovery records for empty or collected caches and returns their IDs. It does not close live caches. Their next successful write registers them again. Closing a cache unregisters it immediately. The registry holds only weak references. Implicit Valkey copies are hidden; a supplied memory cache keeps its own discovery settings.
+
+Both methods are available through a worker client and operate in the hosting cache's thread. Namespace views delegate discovery and pruning to their root; they do not restrict the results to the namespace. Worker clients return memory cache records or Valkey prefix records, depending on the hosted backend.
 
 | Option                 | Default   | Meaning                                                                                   |
 | ---------------------- | --------- | ----------------------------------------------------------------------------------------- |
 | `name`                 | Unset     | Optional display name for discovery.                                                      |
-| `discoverable`         | `true`    | Include this cache in `listMemoryCaches()`.                                               |
+| `discoverable`         | `true`    | Include this cache in `listCaches()` results.                                             |
 | `ttl`                  | `0`       | Fresh duration in milliseconds.                                                           |
 | `staleTtl`             | `0`       | Additional stale duration in milliseconds.                                                |
 | `maxEntries`           | Unlimited | Reject a new ID with `MEMORIA_FULL` if reclaiming expired entries does not free capacity. |
@@ -292,6 +296,7 @@ Check `error.code`; do not rely on `instanceof` across workers. `MemoriaError(me
 | `MEMORIA_DISCONNECTED`          | The connection was lost.                                                                       |
 | `MEMORIA_TIMEOUT`               | No reply before the request deadline; remote work is not rolled back.                          |
 | `MEMORIA_UNKNOWN_MESSAGE`       | Unsupported wire operation.                                                                    |
+| `MEMORIA_UNSUPPORTED_OPERATION` | The hosted cache does not support discovery or pruning.                                        |
 | `MEMORIA_SERIALIZATION_FAILED`  | A message or value could not be cloned or decoded.                                             |
 | `MEMORIA_VALIDATION_FAILED`     | A value did not match the configured schema, or validation threw. Inspect `cause` for details. |
 | `MEMORIA_FULL`                  | In-memory capacity exhausted.                                                                  |

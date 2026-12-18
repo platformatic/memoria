@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { createCache, createWorkerCache, createWorkerServer, listMemoryCaches } from '../src/index.ts'
+import { createCache, createWorkerCache, createWorkerServer } from '../src/index.ts'
 import { attachPort } from './ports.ts'
 
 test('namespace metadata defaults apply only to set and merge plain objects shallowly', async () => {
@@ -71,8 +71,8 @@ test('views expose local IDs, share the backend and preserve global dependencies
   assert.deepEqual(items.map(item => item.tags), [['red'], ['blue', 'green']])
   assert.deepEqual(items[1].parentIds, ['pages/1'])
   assert.deepEqual(await root.listByTags(['red']), ['users/1', 'pages/1'])
-  const caches = await listMemoryCaches()
-  assert.deepEqual(caches.map(cache => cache.id), [root.id])
+  const caches = await root.listCaches()
+  assert.deepEqual(caches.map(cache => 'id' in cache ? cache.id : undefined), [root.id])
   await users.delete('1')
   assert.deepEqual(await pages.list(), [])
   assert.deepEqual(await root.list(), [])

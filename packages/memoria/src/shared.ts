@@ -13,6 +13,8 @@ export const Protocol = {
   SET: 'plt.memoria.set',
   DELETE: 'plt.memoria.delete',
   DELETE_BY_TAGS: 'plt.memoria.deleteByTags',
+  LIST_CACHES: 'plt.memoria.listCaches',
+  PRUNE_EMPTY_CACHES: 'plt.memoria.pruneEmptyCaches',
   UPDATE_VALIDITY: 'plt.memoria.updateValidity',
   GET_METADATA: 'plt.memoria.getMetadata',
   UPDATE_METADATA: 'plt.memoria.updateMetadata',
