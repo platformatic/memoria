@@ -143,6 +143,31 @@ const cache = await createValkeyCache<string>({
 
 The cache exposes the full [core API](../memoria/README.md#cache-api), including lists with `offset` and `limit`, and asynchronous iterators with `batchSize`. No wrapper is needed.
 
+[Namespace views](../memoria/README.md#namespaces) share the same Valkey prefix. Clients map IDs locally and use the existing tag indexes for namespace listings. Entries written before namespace indexing remain readable by ID and appear in namespace listings after their next `set()`.
+
+## Cache discovery
+
+```ts
+import { createValkeyCache } from '@platformatic/memoria-valkey'
+
+await using cache = await createValkeyCache({
+  prefix: 'responses',
+  connection: { host: '127.0.0.1', port: 6379 }
+})
+const caches = await cache.listCaches() // [{ prefix: 'responses', size: 42 }]
+const removed = await cache.pruneEmptyCaches() // ['old-responses']
+```
+
+Both methods reuse the cache's internal connection and discover all registered prefixes on the same server or cluster. They are also available on a worker client when its server hosts a Valkey cache. Backends without discovery support reject these worker requests with `MEMORIA_UNSUPPORTED_OPERATION`. Each `set()` registers the prefix with `SADD memoria:v2:caches` after writing the entry and its indexes. Grant writers access to this shared key. Registration failures reject `set()` even though the entry has already been stored. Older prefixes appear on their next write.
+
+Listing uses `SMEMBERS` and concurrent `HLEN` reads. It counts each prefix once, excludes empty indexes and leaves the registry intact. Sizes reflect index fields and may include orphan references. Closing a client does not remove its prefix.
+
+After deletion or expiration, run `cache.pruneEmptyCaches()` to remove empty prefixes with `SREM`. It rechecks each removed index and restores registrations for concurrent writes. Discovery is not a snapshot.
+
+## Application metadata
+
+[Application metadata](../memoria/README.md#application-metadata) uses a separate MessagePack hash field. `getMetadata()` reads only this field and its deadlines. `set()` reserves the field even when metadata is absent. `updateMetadata()` uses `HSETEX FXX` to avoid recreating expired keys and invalidates local and peer copies. Older entries without the field remain readable; metadata updates take effect after the next `set()`.
+
 ## Reconnection
 
 After initial setup, losing the command connection or a cluster primary puts the cache in `reconnecting` and fires `onDisconnect(error)` once. New requests reject immediately with `MEMORIA_DISCONNECTED`. Pending requests reject with the same code once the driver, local cache or schema validator settles. Memoria overrides the driver's command connection retry, offline queue and resend settings. It never replays interrupted requests. A write may already have taken effect.

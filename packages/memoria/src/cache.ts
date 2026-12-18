@@ -1,8 +1,10 @@
 import { Heap } from 'mnemonist'
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
-import { MemoriaError, validateEntryNames, validateName, validateTagFilter } from './shared.ts'
+import { setImmediate } from 'node:timers/promises'
+import { NamespacedCache, tagFor, type TaggedListOptions } from './namespace.ts'
 import { validateSchema, validateValue } from './schema.ts'
+import { isPublicTag, MemoriaError, validateEntryNames, validateName, validateTagFilter } from './shared.ts'
 import type {
   BaseListOptions,
   Cache,
@@ -15,7 +17,9 @@ import type {
   IteratorOptions,
   LifecycleStatus,
   ListItem,
+  MemoryCacheInfo,
   MemoryCacheOptions,
+  NamespaceDefaults,
   SetOptions,
   TagFilter,
   TraversalContext,
@@ -67,6 +71,8 @@ export class Deadlines {
   }
 }
 
+const registry = new Map<string, MemoryCache>()
+
 export class MemoryCache<T = unknown> implements Cache<T> {
   #id: string
   #lifecycleStatus: LifecycleStatus
@@ -103,6 +109,35 @@ export class MemoryCache<T = unknown> implements Cache<T> {
     this.#due = Infinity
     this.#deadlines = new Deadlines()
     this.#expirationCallback = this.#onExpirationTimer.bind(this)
+
+    if (options.discoverable !== false) {
+      registry.set(this.#id, this)
+    }
+  }
+
+  async listCaches (): Promise<MemoryCacheInfo[]> {
+    this.#assertReady()
+    const now = Date.now()
+    const caches: MemoryCacheInfo[] = []
+    for (const cache of registry.values()) {
+      caches.push(cache.#info(now))
+    }
+    return caches
+  }
+
+  async pruneEmptyCaches (): Promise<string[]> {
+    this.#assertReady()
+    const now = Date.now()
+    const removed: string[] = []
+
+    // Drop discovery records, not live cache instances or their expired entries.
+    for (const [id, cache] of registry) {
+      if (cache.#info(now).size === 0) {
+        registry.delete(id)
+        removed.push(id)
+      }
+    }
+    return removed
   }
 
   get id (): string {
@@ -111,6 +146,20 @@ export class MemoryCache<T = unknown> implements Cache<T> {
 
   get status (): LifecycleStatus {
     return this.#lifecycleStatus
+  }
+
+  namespace<V = T> (name: string, defaults?: NamespaceDefaults): Cache<V> {
+    return new NamespacedCache<V>(this, name, defaults, this.#options.namespace)
+  }
+
+  ref (id: string): string {
+    validateName(id, 'id')
+    return id
+  }
+
+  belongsTo (id: string): boolean {
+    validateName(id, 'id')
+    return true
   }
 
   async get (key: string, options?: GetOptions): Promise<Entry<T> | undefined> {
@@ -143,6 +192,22 @@ export class MemoryCache<T = unknown> implements Cache<T> {
     }
   }
 
+  async deleteByTags (tags: TagFilter, internalTag?: string): Promise<void> {
+    const finishRequest = this.#createRequest()
+
+    try {
+      // Collect IDs before deletion changes the indexes. Matches can share descendants.
+      const ids = await this.#listByTags(tags, { internalTag, offset: 0, batchSize: Number.MAX_SAFE_INTEGER }) as string[]
+      let context: TraversalContext | undefined
+      for (const id of ids) {
+        context ??= this.#createTraversal(id, 'delete', this.id)
+        await this.#delete(id, context)
+      }
+    } finally {
+      finishRequest()
+    }
+  }
+
   async updateValidity (key: string, expiresAt: number | null): Promise<void> {
     const finishRequest = this.#createRequest()
 
@@ -159,6 +224,33 @@ export class MemoryCache<T = unknown> implements Cache<T> {
       }
     } finally {
       finishRequest()
+    }
+  }
+
+  async getMetadata (key: string, options?: GetOptions): Promise<unknown> {
+    this.#assertReady()
+    validateName(key, 'id')
+    const entry = this.#readLocalEntry(key)
+    const now = Date.now()
+    if (
+      entry &&
+      !this.#isExpired(entry, now) &&
+      (options?.allowStale || entry.staleAt === null || entry.staleAt > now)
+    ) {
+      return entry.metadata
+    }
+  }
+
+  async updateMetadata (key: string, metadata: unknown): Promise<void> {
+    this.#assertReady()
+    validateName(key, 'id')
+    const entry = this.#readLocalEntry(key)
+    if (entry && !this.#isExpired(entry, Date.now())) {
+      if (metadata === undefined) {
+        delete entry.metadata
+      } else {
+        entry.metadata = metadata
+      }
     }
   }
 
@@ -264,6 +356,7 @@ export class MemoryCache<T = unknown> implements Cache<T> {
   close (): Promise<void> {
     if (!this.#closePromise) {
       this.#lifecycleStatus = 'closing'
+      registry.delete(this.#id)
       clearTimeout(this.#timer)
 
       this.#closePromise = this.#closeResources()
@@ -282,6 +375,19 @@ export class MemoryCache<T = unknown> implements Cache<T> {
     }
 
     return this.#closePromise
+  }
+
+  #info (now: number): MemoryCacheInfo {
+    // Only scan entries when expiration cleanup is behind the earliest deadline.
+    let size = this.#entries.size
+    if ((this.#deadlines.first?.at ?? Infinity) <= now) {
+      for (const entry of this.#entries.values()) {
+        if (this.#isExpired(entry, now)) {
+          size--
+        }
+      }
+    }
+    return { id: this.#id, name: this.#options.name, size }
   }
 
   async #closeResources (): Promise<void> {
@@ -310,6 +416,11 @@ export class MemoryCache<T = unknown> implements Cache<T> {
 
   #writeLocalEntry (entry: Entry<T>): void {
     this.#entries.set(entry.id, entry)
+
+    // A successful write makes a pruned cache discoverable again, unless it is closing.
+    if (this.#options.discoverable !== false && this.#lifecycleStatus === 'ready' && !registry.has(this.#id)) {
+      registry.set(this.#id, this)
+    }
   }
 
   #deleteLocalEntry (id: string): void {
@@ -341,7 +452,7 @@ export class MemoryCache<T = unknown> implements Cache<T> {
     }
 
     // Share the value, but keep callers from changing the metadata used by the indexes.
-    return { ...entry, tags: [...entry.tags], parentIds: [...entry.parentIds] }
+    return { ...entry, tags: entry.tags.filter(isPublicTag), parentIds: [...entry.parentIds] }
   }
 
   async #write (entry: Entry<T>): Promise<void> {
@@ -369,6 +480,12 @@ export class MemoryCache<T = unknown> implements Cache<T> {
   async #set (id: string, value: T, options: SetOptions, source = this.id): Promise<void> {
     // Reject invalid names before a rewrite can delete the old entry or its descendants.
     validateEntryNames(id, options)
+    const internalTag = tagFor(id, options, this.#options.namespace?.mapper)
+    const tags = [...new Set(options.tags)]
+    if (internalTag) {
+      tags.push(internalTag)
+    }
+
     const ttl = options.ttl ?? this.#options.ttl ?? 0
     const stale = options.staleTtl ?? this.#options.staleTtl ?? 0
     if (![ttl, stale].every((n): boolean => Number.isSafeInteger(n) && n >= 0)) {
@@ -396,7 +513,8 @@ export class MemoryCache<T = unknown> implements Cache<T> {
       id,
       value,
       parentIds,
-      tags: [...new Set(options.tags)],
+      tags,
+      ...(options.metadata === undefined ? {} : { metadata: options.metadata }),
       createdAt: old?.createdAt ?? now,
       updatedAt: now,
       staleAt: ttl ? now + ttl : null,
@@ -419,6 +537,12 @@ export class MemoryCache<T = unknown> implements Cache<T> {
       return
     }
     context.visited.add(id)
+
+    // Let timers and other requests run during large root selections and cascades.
+    context.processed = (context.processed ?? 0) + 1
+    if (context.processed % 128 === 0) {
+      await setImmediate()
+    }
 
     // Walk even when the parent has no entry. Expiration is per entry and never cascades.
     if (context.reason !== 'expire') {
@@ -467,8 +591,8 @@ export class MemoryCache<T = unknown> implements Cache<T> {
     return this.#page(this.#entries.keys(), options)
   }
 
-  async #listByTags (tags: TagFilter, options: ChildrenIteratorOptions): Promise<(string | Entry<T>)[]> {
-    validateTagFilter(tags)
+  async #listByTags (tags: TagFilter, options: TaggedListOptions): Promise<(string | Entry<T>)[]> {
+    validateTagFilter(tags, options.internalTag)
 
     // Intersect tags within each group, then take the union of the groups.
     const ids = new Set<string>()
@@ -485,11 +609,7 @@ export class MemoryCache<T = unknown> implements Cache<T> {
     return this.#page(ids, options)
   }
 
-  async #children (
-    id: string,
-    options: ChildrenIteratorOptions,
-    context: TraversalContext
-  ): Promise<(string | Entry<T>)[]> {
+  async #children (id: string, options: TaggedListOptions, context: TraversalContext): Promise<(string | Entry<T>)[]> {
     validateName(id, 'id')
 
     const result: (string | Entry<T>)[] = []
@@ -512,7 +632,10 @@ export class MemoryCache<T = unknown> implements Cache<T> {
         }
       }
 
-      for (const item of await this.#page(ids, { ...options, offset: 0, batchSize: undefined })) {
+      // Traverse every child, but paginate only those visible in this view.
+      const tag = options.internalTag
+      const visible = tag ? ids.filter(child => this.#tags.get(tag)?.has(child)) : ids
+      for (const item of await this.#page(visible, { ...options, offset: 0, batchSize: undefined })) {
         result.push(item)
       }
 
@@ -643,7 +766,7 @@ export class MemoryCache<T = unknown> implements Cache<T> {
     for (const entry of entries.slice(start, start + (options.batchSize ?? Infinity))) {
       if (options.withValues) {
         const value = this.#options.schema ? await validateValue(this.#options.schema, entry.value) : entry.value
-        page.push({ ...entry, value, tags: [...entry.tags], parentIds: [...entry.parentIds] })
+        page.push({ ...entry, value, tags: entry.tags.filter(isPublicTag), parentIds: [...entry.parentIds] })
       } else {
         page.push(entry.id)
       }

@@ -22,7 +22,7 @@ export interface Subscription {
   active: boolean
 }
 
-export interface ValkeyCacheOptions<T = unknown> extends MemoryCacheOptions<T> {
+export interface ValkeyCacheOptions<T = unknown> extends Omit<MemoryCacheOptions<T>, 'name' | 'discoverable'> {
   prefix: string
   reconnectAttempts?: number
   reconnectInterval?: number | ((attempt: number) => number)

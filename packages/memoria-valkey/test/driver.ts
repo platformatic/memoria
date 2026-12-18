@@ -54,6 +54,9 @@ export function mockDriver (t: TestContext, primaries = 1): MockDriver {
     return fields.map(field => {
       if (!entry) return null
       if (field === 'value') return codec.pack(entry.value)
+      if (field === 'metadata') {
+        return entry.metadata === undefined ? null : codec.pack(entry.metadata)
+      }
       if (field === 'parentIds' || field === 'tags') return Buffer.from(JSON.stringify(entry[field]))
       const value = entry[field as keyof Entry]
       return value === null ? null : Buffer.from(String(value))

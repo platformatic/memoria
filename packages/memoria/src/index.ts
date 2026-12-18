@@ -1,4 +1,5 @@
 export * from './cache.ts'
+export { NamespacedCache, tagFor, type TaggedListOptions } from './namespace.ts'
 export * from './shared.ts'
 export * from './types.ts'
 export * from './worker.ts'
