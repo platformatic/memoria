@@ -33,7 +33,7 @@ import {
 } from '@platformatic/memoria/validators'
 import type { Cluster, Command, Redis } from 'iovalkey'
 import { forEach } from 'hwp'
-import type { Packr } from 'msgpackr'
+import type { MessagePack } from 'msgpack5'
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import {
@@ -87,7 +87,7 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
   #prefix: string
   #serializer?: Serializer<T>
   #deserializer?: Deserializer<T>
-  #metadataCodec?: Packr
+  #metadataCodec?: MessagePack
   #pendingCacheUpdates: Map<string, number>
   #cacheUpdateSequence: number
   #client?: Client
@@ -562,10 +562,10 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
   async #connect (): Promise<void> {
     if (this.#serializer === undefined) {
       // Load Watt's default codec only when the application has not supplied its own.
-      const { Packr } = await import('msgpackr')
-      const codec = new Packr({ moreTypes: true })
-      this.#serializer = value => codec.pack(value)
-      this.#deserializer = bytes => codec.unpack(bytes)
+      const { default: msgpack5 } = await import('msgpack5')
+      const codec = msgpack5({ mapExtension: 0x4d })
+      this.#serializer = value => codec.encode(value)
+      this.#deserializer = bytes => codec.decode(bytes) as T
     }
 
     if (this.#status === 'reconnecting') {
@@ -710,10 +710,10 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
   }
 
   // Custom value codecs can be specific to T. Metadata always uses MessagePack.
-  async #getMetadataCodec (): Promise<Packr> {
+  async #getMetadataCodec (): Promise<MessagePack> {
     if (!this.#metadataCodec) {
-      const { Packr } = await import('msgpackr')
-      this.#metadataCodec = new Packr({ moreTypes: true })
+      const { default: msgpack5 } = await import('msgpack5')
+      this.#metadataCodec = msgpack5({ mapExtension: 0x4d })
     }
     return this.#metadataCodec
   }
@@ -721,7 +721,7 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
   async #encodeMetadata (metadata: unknown): Promise<Buffer> {
     try {
       const codec = await this.#getMetadataCodec()
-      return codec.pack(metadata)
+      return codec.encode(metadata)
     } catch (cause) {
       throw new MemoriaError('The metadata could not be serialized.', 'MEMORIA_SERIALIZATION_FAILED', cause)
     }
@@ -730,7 +730,7 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
   async #decodeMetadata (bytes: Buffer): Promise<unknown> {
     try {
       const codec = await this.#getMetadataCodec()
-      return codec.unpack(bytes)
+      return codec.decode(bytes)
     } catch (cause) {
       throw new MemoriaError('The metadata could not be deserialized.', 'MEMORIA_SERIALIZATION_FAILED', cause)
     }

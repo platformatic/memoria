@@ -522,13 +522,39 @@ describe('cache', () => {
     test('factories return ready caches and preserve values across instances', async t => {
       const { a, b, store } = await peers(t)
       assert.equal(store.status, 'ready')
-      await a.set('ready', new Map([['key', 123n]]))
+      const value = {
+        plain: { name: 'Ada' },
+        map: new Map([['key', 123]]),
+        bytes: Buffer.from('hello'),
+        date: new Date(1000)
+      }
+      const metadata = { plain: { version: 1 }, map: new Map([['key', 'value']]) }
+      await a.set('ready', value, { metadata })
       const ready = await b.get('ready')
-      assert.deepEqual(ready?.value, new Map([['key', 123n]]))
+      assert.deepEqual(ready?.value, value)
+      assert.deepEqual(ready?.metadata, metadata)
+      assert.deepEqual(await b.getMetadata('ready'), metadata)
       await a.delete('ready')
       assert.equal(await b.get('missing'), undefined)
       await a.delete('missing')
       await a.updateValidity('missing', null)
+    })
+
+    test('the default codec omits undefined properties and does not preserve unsupported instances', async t => {
+      const { a, b } = await peers(t)
+      const value = {
+        plain: { present: null, absent: undefined },
+        set: new Set([1, 2]),
+        regexp: /hello/i,
+        error: new Error('test')
+      }
+      await a.set('codec', value, { metadata: value })
+
+      const expected = { plain: { present: null }, set: {}, regexp: {}, error: {} }
+      const entry = await b.get('codec')
+      assert.deepEqual(entry?.value, expected)
+      assert.deepEqual(entry?.metadata, expected)
+      assert.deepEqual(await b.getMetadata('codec'), expected)
     })
 
     test('schemas validate writes, remote reads, listings, and iterators', async t => {
@@ -551,9 +577,9 @@ describe('cache', () => {
       assert.equal(preserved?.value, 2)
 
       // Simulate data written by a client that does not enforce this schema.
-      const { Packr } = await import('msgpackr')
-      const codec = new Packr({ moreTypes: true })
-      await admin.hset(`${prefix}:v2:entry::{child}`, 'value', codec.pack(-1))
+      const { default: msgpack5 } = await import('msgpack5')
+      const codec = msgpack5({ mapExtension: 0x4d })
+      await admin.hset(`${prefix}:v2:entry::{child}`, 'value', codec.encode(-1))
       await assert.rejects(b.get('child'), { code: 'MEMORIA_VALIDATION_FAILED' })
       await assert.rejects(b.list({ withValues: true }), { code: 'MEMORIA_VALIDATION_FAILED' })
       await assert.rejects(b.listByTags(['users'], { withValues: true }), { code: 'MEMORIA_VALIDATION_FAILED' })

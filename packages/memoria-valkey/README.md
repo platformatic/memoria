@@ -120,8 +120,8 @@ The optional `schema` implements Standard Schema v1 for entry values. It validat
 | `nodes`                | Non-empty `ClusterNode[]`      | Seed nodes selecting cluster mode.                                                                                                   |
 | `cluster`              | `ClusterOptions`               | Cluster driver settings; requires `nodes`.                                                                                           |
 | `tracking`             | `'auto'`                       | `'auto'`, `'native'`, or `'pubsub'`; see below.                                                                                      |
-| `serializer`           | MessagePack (`msgpackr`)       | Synchronous `(value: T) => Buffer` function. Supply it together with `deserializer`.                                                 |
-| `deserializer`         | MessagePack (`msgpackr`)       | Synchronous `(bytes: Buffer) => T` function. Metadata-only reads bypass it.                                                          |
+| `serializer`           | MessagePack (`msgpack5`)       | Synchronous `(value: T) => Buffer` function. Supply it together with `deserializer`.                                                 |
+| `deserializer`         | MessagePack (`msgpack5`)       | Synchronous `(bytes: Buffer) => T` function. Metadata-only reads bypass it.                                                          |
 | `ttl`                  | `0`                            | Default fresh lifetime in milliseconds.                                                                                              |
 | `staleTtl`             | `0`                            | Default additional stale lifetime in milliseconds.                                                                                   |
 | `maxEntries`           | Unlimited                      | Limits copies in the implicit memory cache, not the shared Valkey database. A full internal cache does not reject the backend write. |
@@ -198,11 +198,11 @@ Valkey expiration and internal cache cleanup discard expired entries without an 
 
 Use ordinary JavaScript objects, arrays, and primitive values in both memory and Valkey. Custom prototypes and methods are not preserved; getters can become ordinary properties containing their evaluated values, and functions are not supported. Values must be supported by the configured serializer even for calls in the same thread.
 
-The default uses MessagePack through `msgpackr`, with `new Packr({ moreTypes: true })`, matching Watt. The package is imported during `connect()` only when custom codec functions have not been supplied. It also supports built-in types such as `Map`, `Set`, `Date`, and `RegExp`; this does not preserve custom class behavior. Values accessed through workers must additionally support structured clone.
+The default uses MessagePack through `msgpack5` 7.0.1 or later, with `msgpack5({ mapExtension: 0x4d })`, matching Watt. The package is imported during `connect()` only when custom codec functions have not been supplied. It preserves plain objects, `Map`, `Date`, and `Buffer` values. Object properties with `undefined` values are omitted; `Set`, `RegExp`, and `Error` instances are not preserved. `bigint` values and top-level `undefined` are not supported. Values accessed through workers must additionally support structured clone. Metadata always uses this MessagePack codec, even when custom value codecs are supplied, and loads it lazily when needed.
 
 An optional `schema` validates values before `set()` changes storage or invalidates dependencies, after decoding remote values, and on internal cache hits. Listings and iterators validate every returned value when `withValues: true`. Metadata-only and ID-only reads bypass value validation. Schema failures use `MEMORIA_VALIDATION_FAILED`, independently of serializer failures.
 
-MessagePack cannot read values written by the previous V8 serializer. Use a fresh `prefix` when changing codecs, or explicitly configure the previous serializer while reading old data. There is no automatic codec migration.
+The new codec cannot read entries written by the previous `msgpackr` or V8 serializers. Use a fresh `prefix` when upgrading, including when custom value codecs are supplied, because metadata also changes format. Custom value codecs can retain the previous value format, but do not change the metadata codec. There is no automatic codec migration; old and new deployments must not share a prefix.
 
 Entry and index writes are not atomic. A command failure can leave some changes applied. Concurrent caches are not isolated, and listing is not a snapshot. Iterator pages repeat index reads and ordering.
 

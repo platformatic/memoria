@@ -12,16 +12,16 @@ import {
 import { createValkeyCache, ValkeyCache } from '../src/index.ts'
 import { setImmediate } from 'node:timers/promises'
 import { mockDriver, storedEntry } from './driver.ts'
-import { Packr } from 'msgpackr'
+import msgpack5 from 'msgpack5'
 import { registerHooks } from 'node:module'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { MessageChannel } from 'node:worker_threads'
 import { attachPort } from '../../memoria/test/ports.ts'
 
-const codec = new Packr({ moreTypes: true })
-const serialize = (value: unknown): Buffer => codec.pack(value)
-const deserialize = (bytes: Buffer): unknown => codec.unpack(bytes)
+const codec = msgpack5({ mapExtension: 0x4d })
+const serialize = (value: unknown): Buffer => codec.encode(value)
+const deserialize = (bytes: Buffer): unknown => codec.decode(bytes)
 
 const numberSchema = {
   '~standard': {
@@ -1081,13 +1081,13 @@ describe('internal-cache', () => {
 })
 
 describe('optional-dependency', () => {
-  test('msgpackr is loaded only during connection setup without a custom codec', async t => {
+  test('msgpack5 is loaded only during connection setup without a custom codec', async t => {
     mockDriver(t)
     const cause = new Error('default codec unavailable')
     let imports = 0
     const hook = registerHooks({
       resolve (specifier, context, next) {
-        if (specifier === 'msgpackr') {
+        if (specifier === 'msgpack5') {
           imports++
           throw cause
         }
@@ -1136,8 +1136,6 @@ describe('public-api', () => {
     const value = {
       plain: { name: 'Ada' },
       map: new Map([['a', 1]]),
-      set: new Set([1, 2]),
-      regexp: /hello/i,
       bytes: Buffer.from('hello'),
       date: new Date(1000)
     }
@@ -1146,6 +1144,17 @@ describe('public-api', () => {
     t.after(() => cache.close())
     const entry = await cache.get('a')
     assert.deepEqual(entry?.value, value)
+  })
+
+  test('the default codec rejects unsupported values and bigint metadata', async t => {
+    mockDriver(t)
+    const cache = await createValkeyCache({ prefix: 'codec' })
+    t.after(() => cache.close())
+
+    for (const value of [123n, undefined, [undefined]]) {
+      await assert.rejects(cache.set('a', value), { code: 'MEMORIA_SERIALIZATION_FAILED' })
+    }
+    await assert.rejects(cache.set('a', 1, { metadata: 123n }), { code: 'MEMORIA_SERIALIZATION_FAILED' })
   })
 })
 
