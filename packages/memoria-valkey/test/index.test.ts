@@ -39,8 +39,9 @@ test('pruning repairs concurrent writes and ignores prefixes removed by peers', 
   mockDriver(t)
   t.mock.method(Redis.prototype, 'smembers', async () => ['writer', 'peer'])
   t.mock.method(Redis.prototype, 'srem', async (_: string, prefix: string) => Number(prefix === 'writer'))
-  const sizes = [0, 0, 1]
-  t.mock.method(Redis.prototype, 'hlen', async () => sizes.shift())
+  let writerReads = 0
+  t.mock.method(Redis.prototype, 'hlen', async (key: string) =>
+    key.startsWith('writer:') ? Number(writerReads++ > 0) : 0)
   const restore = t.mock.method(Redis.prototype, 'sadd', async () => 1)
   await using cache = await createValkeyCache({ prefix: 'test' })
   assert.deepEqual(await cache.pruneEmptyCaches(), [])
@@ -93,13 +94,45 @@ test('discovery observes connection and closed lifecycle errors', async t => {
   await assert.rejects(cache.listCaches(), { code: 'MEMORIA_CLOSED' })
 })
 
+test('discovery bounds registry concurrency for listing and pruning', async t => {
+  mockDriver(t)
+  const prefixes = Array.from({ length: 40 }, (_, i) => `cache-${i}`)
+  t.mock.method(Redis.prototype, 'smembers', async () => prefixes)
+  t.mock.method(Redis.prototype, 'srem', async () => 1)
+  let active = 0
+  let peak = 0
+  let size = 1
+  const reads = t.mock.method(Redis.prototype, 'hlen', async () => {
+    peak = Math.max(peak, ++active)
+    try {
+      await setImmediate()
+      return size
+    } finally {
+      active--
+    }
+  })
+  await using cache = await createValkeyCache({ prefix: 'test' })
+
+  assert.deepEqual(await cache.listCaches(), prefixes.map(prefix => ({ prefix, size: 1 })))
+  assert.equal(peak, 16)
+  assert.equal(active, 0)
+  assert.equal(reads.mock.callCount(), 40)
+
+  size = 0
+  peak = 0
+  assert.deepEqual(await cache.pruneEmptyCaches(), prefixes)
+  assert.equal(peak, 16)
+  assert.equal(active, 0)
+  assert.equal(reads.mock.callCount(), 120)
+})
+
 test('discovery drains registry reads after a command failure before closing', async t => {
   const driver = mockDriver(t)
   const started = Promise.withResolvers<void>()
   const release = Promise.withResolvers<number>()
   const cause = new Error('Registry read failed.')
-  t.mock.method(Redis.prototype, 'smembers', async () => ['failed', 'pending'])
-  t.mock.method(Redis.prototype, 'hlen', async (key: string) => {
+  t.mock.method(Redis.prototype, 'smembers', async () => ['pending', 'failed', 'queued'])
+  const reads = t.mock.method(Redis.prototype, 'hlen', async (key: string) => {
     if (key.startsWith('failed:')) {
       throw cause
     }
@@ -110,12 +143,14 @@ test('discovery drains registry reads after a command failure before closing', a
   const listing = cache.listCaches()
   const rejected = assert.rejects(listing, { code: 'MEMORIA_STORAGE_ERROR', cause })
   await started.promise
+  await setImmediate()
   const disconnect = t.mock.method(driver.clients[0], 'disconnect', () => {})
   const closing = cache.close()
   assert.equal(disconnect.mock.callCount(), 0)
   release.resolve(1)
   await rejected
   await closing
+  assert.equal(reads.mock.callCount(), 2)
   assert.equal(disconnect.mock.callCount(), 1)
 })
 
@@ -231,6 +266,35 @@ test('failed parallel deletion drains accepted work before close disconnects', a
   release.resolve()
   await rejected
   await closing
+  assert.equal(disconnect.mock.callCount(), 1)
+})
+
+test('closing waits for a pending metadata read before disconnecting', async t => {
+  const driver = mockDriver(t)
+  const started = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<(Buffer | null)[]>()
+  t.mock.method(Redis.prototype, 'hmgetBuffer', () => {
+    started.resolve()
+    return release.promise
+  })
+  await using cache = await createValkeyCache({ prefix: 'metadata' })
+  const reading = cache.getMetadata('a')
+  await started.promise
+  const disconnect = t.mock.method(driver.clients[0], 'disconnect')
+  const closing = cache.close()
+
+  // Let shutdown reach its pending-request barrier before completing the read.
+  try {
+    await setImmediate()
+    assert.equal(cache.status, 'closing')
+    assert.equal(disconnect.mock.callCount(), 0)
+  } finally {
+    release.resolve([serialize({ version: 1 }), null, null])
+  }
+
+  assert.deepEqual(await reading, { version: 1 })
+  await closing
+  assert.equal(cache.status, 'closed')
   assert.equal(disconnect.mock.callCount(), 1)
 })
 

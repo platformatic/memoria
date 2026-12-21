@@ -135,6 +135,43 @@ for (const cluster of [false, true]) {
     await writer.delete('parent')
   })
 
+  test(`metadata updates do not recreate entries that expire before the write (cluster: ${cluster})`, async t => {
+    const url = new URL(
+      cluster
+        ? (process.env.MEMORIA_TEST_CLUSTER ?? 'redis://127.0.0.1:7001')
+        : (process.env.MEMORIA_TEST_SERVER ?? 'redis://127.0.0.1:6379')
+    )
+    const connection = { host: url.hostname, port: Number(url.port) }
+    const prefix = `metadata-expiration:${randomUUID()}`
+    const key = `${prefix}:v2:entry::{a}`
+    const admin = cluster ? new Cluster([connection]) : new Redis(connection)
+    t.after(() => admin.disconnect())
+    await using cache = await createValkeyCache({
+      prefix,
+      ...(cluster ? { nodes: [connection] } : { connection })
+    })
+    await cache.set('a', 1, { metadata: 'old' })
+    assert.equal(await admin.exists(key), 1)
+
+    // Expire the stored entry immediately before Valkey receives the metadata update.
+    const original = Redis.prototype.sendCommand
+    let expired = false
+    t.mock.method(Redis.prototype, 'sendCommand', async function (this: Redis, ...args: Parameters<Redis['sendCommand']>) {
+      const [command] = args
+      if (command.name === 'hsetex' && command.args[0] === key) {
+        assert.equal(await admin.pexpire(key, 0), 1)
+        expired = true
+      }
+      return original.apply(this, args)
+    })
+
+    await cache.updateMetadata('a', 'new')
+    assert.ok(expired)
+    assert.equal(await admin.exists(key), 0)
+    assert.equal(await cache.getMetadata('a'), undefined)
+    assert.equal(await cache.get('a'), undefined)
+  })
+
   test(`a lost command socket restores reads and writes (cluster: ${cluster})`, { timeout: 15000 }, async t => {
     const url = new URL(
       cluster

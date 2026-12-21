@@ -176,26 +176,45 @@ export class NamespacedCache<T = unknown> implements Cache<T> {
   }
 
   listIterator<O extends IteratorOptions = {}> (options?: O): AsyncIterableIterator<ListItem<T, O>> {
-    return this.#iterate(this.#root.listByTagsIterator([[this.#tag]], this.#scoped(options)))
+    return this.#iterate(
+      (offset, limit): Promise<ListItem<T, O>[]> =>
+        this.#root.listByTags([[this.#tag]], this.#scoped({ ...options, offset, limit })) as Promise<ListItem<T, O>[]>,
+      options
+    )
   }
 
   listByTagsIterator<O extends IteratorOptions = {}> (
     tags: TagFilter,
     options?: O
   ): AsyncIterableIterator<ListItem<T, O>> {
-    return this.#iterate(this.#root.listByTagsIterator(this.#filter(tags), this.#scoped(options)))
+    const filter = this.#filter(tags)
+    return this.#iterate(
+      (offset, limit): Promise<ListItem<T, O>[]> =>
+        this.#root.listByTags(filter, this.#scoped({ ...options, offset, limit })) as Promise<ListItem<T, O>[]>,
+      options
+    )
   }
 
   childrenIterator<O extends ChildrenIteratorOptions = {}> (
     id: string,
     options?: O
   ): AsyncIterableIterator<ListItem<T, O>> {
-    return this.#iterate(this.#root.childrenIterator(this.ref(id), this.#scoped(options)))
+    const key = this.ref(id)
+    return this.#iterate(
+      (offset, limit): Promise<ListItem<T, O>[]> =>
+        this.#root.children(key, this.#scoped({ ...options, offset, limit })) as Promise<ListItem<T, O>[]>,
+      options
+    )
   }
 
   // Only the root owns the backend.
-  async close (): Promise<void> {}
-  async [Symbol.asyncDispose] (): Promise<void> {}
+  close (): Promise<void> {
+    return Promise.resolve()
+  }
+
+  [Symbol.asyncDispose] (): Promise<void> {
+    return Promise.resolve()
+  }
 
   #filter (tags: TagFilter): TagFilter {
     validateTagFilter(tags)
@@ -229,9 +248,27 @@ export class NamespacedCache<T = unknown> implements Cache<T> {
     return local
   }
 
-  async * #iterate<I extends string | Entry<T>> (items: AsyncIterable<I>): AsyncIterableIterator<I> {
-    for await (const item of items) {
-      yield this.#local(item)
+  async * #iterate<I extends string | Entry<T>> (
+    page: (offset: number, limit: number) => Promise<I[]>,
+    options?: IteratorOptions
+  ): AsyncIterableIterator<I> {
+    const batchSize = options?.batchSize ?? 10
+    let offset = options?.offset ?? 0
+    if (!Number.isSafeInteger(batchSize) || batchSize <= 0 || !Number.isSafeInteger(offset) || offset < 0) {
+      throw new MemoriaError(
+        'The batchSize must be a positive safe integer, and the offset must be a non-negative safe integer.',
+        'MEMORIA_INVALID_OPTIONS'
+      )
+    }
+
+    // Convert whole pages without fetching the next one until the consumer requests it.
+    while (true) {
+      const items = await this.#page(page(offset, batchSize))
+      yield * items
+      if (items.length < batchSize) {
+        return
+      }
+      offset += items.length
     }
   }
 }

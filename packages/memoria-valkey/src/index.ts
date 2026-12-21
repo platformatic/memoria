@@ -265,6 +265,8 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
   async getMetadata (key: string, options?: GetOptions): Promise<unknown> {
     this.#assertReady()
     const client = this.#assertConnected()
+
+    // Keep close() from disconnecting the client before the metadata read completes.
     const { promise, resolve } = Promise.withResolvers<void>()
     this.#requests.add(promise)
 
@@ -303,7 +305,7 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
       const bytes = metadata === undefined ? '' : await this.#encodeMetadata(metadata)
       this.#assertConnected(client)
 
-      // FXX prevents a concurrent expiration from creating a metadata-only hash.
+      // FXX sets fields only if they already exist, so an expired entry cannot become a metadata-only hash.
       const command = new this.#fieldCommand!('hsetex', [key, 'FXX', 'FIELDS', 1, 'metadata', bytes])
       command.getKeys = this.#commandKeys.bind(this, key)
       const changed = await client.sendCommand(command)
@@ -484,11 +486,17 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
 
   async #readRegistry (client: Client, mode: 'list' | 'prune'): Promise<ValkeyCacheInfo[]> {
     const prefixes = await client.smembers(registry)
-    const results = await Promise.allSettled(prefixes.map(async (prefix): Promise<ValkeyCacheInfo | undefined> => {
+    const results = new Map<string, ValkeyCacheInfo>()
+
+    // Bound registry work and drain in-flight commands before reporting a failure.
+    await this.#concurrently(prefixes, async (prefix): Promise<void> => {
       const index = `${prefix}:v2:entries`
       const size = await client.hlen(index)
       if (mode === 'list') {
-        return size > 0 ? { prefix, size } : undefined
+        if (size > 0) {
+          results.set(prefix, { prefix, size })
+        }
+        return
       }
 
       if (size > 0 || !await client.srem(registry, prefix)) {
@@ -499,17 +507,17 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
         await client.sadd(registry, prefix)
         return
       }
-      return { prefix, size }
-    }))
-
-    // Keep the owning cache open until all registry commands have settled.
-    const caches = results.map(result => {
-      if (result.status === 'rejected') {
-        throw result.reason
-      }
-      return result.value
+      results.set(prefix, { prefix, size })
     })
-    return caches.filter(cache => cache !== undefined)
+
+    const caches: ValkeyCacheInfo[] = []
+    for (const prefix of prefixes) {
+      const cache = results.get(prefix)
+      if (cache !== undefined) {
+        caches.push(cache)
+      }
+    }
+    return caches
   }
 
   // Prettier removes the space after the generator star required by Standard.
@@ -858,15 +866,8 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
     let failure: unknown
     let failed = false
 
-    // hwp's public types require an async iterable.
-    // Prettier removes the space after the generator star required by Standard.
-    // prettier-ignore
-    async function * pendingIds (): AsyncGenerator<string> {
-      yield * ids
-    }
-
     // hwp can reject before its other tasks finish. Drain accepted work before returning.
-    await forEach(pendingIds(), async (id): Promise<void> => {
+    await forEach(ids as unknown as AsyncIterable<string>, async (id: string): Promise<void> => {
       if (failed) {
         return
       }
