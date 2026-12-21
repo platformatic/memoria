@@ -3,10 +3,175 @@ import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { test, type TestContext, after, before, describe } from 'node:test'
 import { type Cache, Protocol, createWorkerCache, createWorkerServer } from '@platformatic/memoria'
-import { createValkeyCache, ValkeyCache, type ValkeyCacheOptions } from '../../src/index.ts'
+import {
+  createValkeyCache,
+  ValkeyCache,
+  type ValkeyCacheOptions
+} from '../../src/index.ts'
 import { setTimeout } from 'node:timers/promises'
 
 for (const cluster of [false, true]) {
+  test(`namespace indexes follow root and view writes (cluster: ${cluster})`, async () => {
+    const url = new URL(
+      cluster
+        ? (process.env.MEMORIA_TEST_CLUSTER ?? 'redis://127.0.0.1:7001')
+        : (process.env.MEMORIA_TEST_SERVER ?? 'redis://127.0.0.1:6379')
+    )
+    const connection = { host: url.hostname, port: Number(url.port) }
+    const options = {
+      prefix: `views:${randomUUID()}`,
+      ...(cluster ? { nodes: [connection] } : { connection })
+    }
+    await using writer = await createValkeyCache({
+      ...options,
+      namespace: {
+        formatter: (name: string, id: string) => `${name}/${id}`,
+        mapper: (key: string) => {
+          const [namespace, id] = key.split('/')
+          return { namespace, id }
+        }
+      }
+    })
+    await using reader = await createValkeyCache(options)
+    const users = writer.namespace<number>('users')
+    const view = reader.namespace<number>('users')
+    assert.equal(reader.ref('users/1'), view.ref('1'))
+    assert.ok(reader.belongsTo('pages/1'))
+    await users.set('1', 42, { tags: ['red'] })
+    await writer.set('pages/1', 'home', { tags: ['red'], parentIds: [users.ref('1')] })
+    await writer.set('users/2', 43, { tags: ['blue'], parentIds: ['pages/1'] })
+    assert.deepEqual(await view.list(), ['1', '2'])
+    assert.deepEqual(await view.listByTags(['red']), ['1'])
+    const first = await view.get('1')
+    assert.deepEqual(first?.tags, ['red'])
+    assert.ok(first && !('internalTag' in first))
+    const children = await view.children('1', { recursive: true, withValues: true })
+    assert.deepEqual(children.map(item => item.id), ['2'])
+    assert.deepEqual(children[0].tags, ['blue'])
+    const all = await reader.list({ withValues: true })
+    assert.ok(all.every(item => item.tags.length === 1 && !('internalTag' in item)))
+    await writer.set('pages/keep', 'keep', { tags: ['red'] })
+    await users.deleteByTags(['red'])
+    assert.deepEqual(await view.list(), [])
+    assert.deepEqual(await reader.list(), ['pages/keep'])
+
+    await writer.set('pages/other', 'other', { tags: ['blue', 'green'] })
+    await writer.deleteByTags([[]])
+    const remaining = await reader.list()
+    assert.equal(remaining.length, 2)
+    await writer.deleteByTags(['red', ['blue', 'green']])
+    assert.deepEqual(await reader.list(), [])
+  })
+
+  test(`discovery counts shared prefixes and prunes empty indexes (cluster: ${cluster})`, async () => {
+    const url = new URL(
+      cluster
+        ? (process.env.MEMORIA_TEST_CLUSTER ?? 'redis://127.0.0.1:7001')
+        : (process.env.MEMORIA_TEST_SERVER ?? 'redis://127.0.0.1:6379')
+    )
+    const connection = { host: url.hostname, port: Number(url.port) }
+    const config = cluster ? { nodes: [connection] } : { connection }
+    const prefix = `discovery:${randomUUID()}`
+    const options = { ...config, prefix }
+    await using first = await createValkeyCache(options)
+    await using second = await createValkeyCache(options)
+    await Promise.all([first.set('a', 1), second.set('b', 2)])
+    await first.set('a', 3)
+    await first.close()
+    const active = await second.listCaches()
+    assert.deepEqual(active.filter(cache => cache.prefix === prefix), [{ prefix, size: 2 }])
+
+    await second.delete('a')
+    await second.updateValidity('b', 0)
+    const empty = await second.listCaches()
+    assert.ok(!empty.some(cache => cache.prefix === prefix))
+    const removed = await second.pruneEmptyCaches()
+    assert.ok(removed.includes(prefix))
+    await second.set('c', 4)
+    const restored = await second.listCaches()
+    assert.deepEqual(restored.find(cache => cache.prefix === prefix), { prefix, size: 1 })
+    await second.delete('c')
+  })
+
+  test(`metadata updates invalidate peer copies without invalidating children (cluster: ${cluster})`, async () => {
+    const url = new URL(
+      cluster
+        ? (process.env.MEMORIA_TEST_CLUSTER ?? 'redis://127.0.0.1:7001')
+        : (process.env.MEMORIA_TEST_SERVER ?? 'redis://127.0.0.1:6379')
+    )
+    const connection = { host: url.hostname, port: Number(url.port) }
+    const options = {
+      prefix: `metadata:${randomUUID()}`,
+      tracking: 'pubsub' as const,
+      ...(cluster ? { nodes: [connection] } : { connection })
+    }
+    await using writer = await createValkeyCache<number>(options)
+    await using reader = await createValkeyCache<number>(options)
+    await writer.updateMetadata('missing', 'ignored')
+    assert.equal(await writer.getMetadata('missing'), undefined)
+    await writer.set('parent', 1, { metadata: 'old', ttl: 30000 })
+    await writer.set('child', 2, { parentIds: ['parent'] })
+    const before = await reader.get('parent')
+    assert.equal(before?.metadata, 'old')
+    await writer.updateMetadata('parent', 'new')
+    assert.equal(await reader.getMetadata('parent'), 'new')
+    const expected = { ...before, metadata: 'new' }
+    assert.deepEqual(await writer.get('parent'), expected)
+
+    // Classic invalidations can arrive after the publisher has returned.
+    for (let attempt = 0; attempt < 100; attempt++) {
+      const current = await reader.get('parent')
+      if (current?.metadata === 'new') {
+        break
+      }
+      await setTimeout(10)
+    }
+    assert.deepEqual(await reader.get('parent'), expected)
+    await writer.updateMetadata('parent', undefined)
+    assert.equal(await reader.getMetadata('parent'), undefined)
+    await writer.updateMetadata('child', false)
+    assert.equal(await reader.getMetadata('child'), false)
+    assert.deepEqual(await writer.children('parent'), ['child'])
+    await writer.delete('parent')
+  })
+
+  test(`metadata updates do not recreate entries that expire before the write (cluster: ${cluster})`, async t => {
+    const url = new URL(
+      cluster
+        ? (process.env.MEMORIA_TEST_CLUSTER ?? 'redis://127.0.0.1:7001')
+        : (process.env.MEMORIA_TEST_SERVER ?? 'redis://127.0.0.1:6379')
+    )
+    const connection = { host: url.hostname, port: Number(url.port) }
+    const prefix = `metadata-expiration:${randomUUID()}`
+    const key = `${prefix}:v2:entry::{a}`
+    const admin = cluster ? new Cluster([connection]) : new Redis(connection)
+    t.after(() => admin.disconnect())
+    await using cache = await createValkeyCache({
+      prefix,
+      ...(cluster ? { nodes: [connection] } : { connection })
+    })
+    await cache.set('a', 1, { metadata: 'old' })
+    assert.equal(await admin.exists(key), 1)
+
+    // Expire the stored entry immediately before Valkey receives the metadata update.
+    const original = Redis.prototype.sendCommand
+    let expired = false
+    t.mock.method(Redis.prototype, 'sendCommand', async function (this: Redis, ...args: Parameters<Redis['sendCommand']>) {
+      const [command] = args
+      if (command.name === 'hsetex' && command.args[0] === key) {
+        assert.equal(await admin.pexpire(key, 0), 1)
+        expired = true
+      }
+      return original.apply(this, args)
+    })
+
+    await cache.updateMetadata('a', 'new')
+    assert.ok(expired)
+    assert.equal(await admin.exists(key), 0)
+    assert.equal(await cache.getMetadata('a'), undefined)
+    assert.equal(await cache.get('a'), undefined)
+  })
+
   test(`a lost command socket restores reads and writes (cluster: ${cluster})`, { timeout: 15000 }, async t => {
     const url = new URL(
       cluster
@@ -394,13 +559,39 @@ describe('cache', () => {
     test('factories return ready caches and preserve values across instances', async t => {
       const { a, b, store } = await peers(t)
       assert.equal(store.status, 'ready')
-      await a.set('ready', new Map([['key', 123n]]))
+      const value = {
+        plain: { name: 'Ada' },
+        map: new Map([['key', 123]]),
+        bytes: Buffer.from('hello'),
+        date: new Date(1000)
+      }
+      const metadata = { plain: { version: 1 }, map: new Map([['key', 'value']]) }
+      await a.set('ready', value, { metadata })
       const ready = await b.get('ready')
-      assert.deepEqual(ready?.value, new Map([['key', 123n]]))
+      assert.deepEqual(ready?.value, value)
+      assert.deepEqual(ready?.metadata, metadata)
+      assert.deepEqual(await b.getMetadata('ready'), metadata)
       await a.delete('ready')
       assert.equal(await b.get('missing'), undefined)
       await a.delete('missing')
       await a.updateValidity('missing', null)
+    })
+
+    test('the default codec omits undefined properties and does not preserve unsupported instances', async t => {
+      const { a, b } = await peers(t)
+      const value = {
+        plain: { present: null, absent: undefined },
+        set: new Set([1, 2]),
+        regexp: /hello/i,
+        error: new Error('test')
+      }
+      await a.set('codec', value, { metadata: value })
+
+      const expected = { plain: { present: null }, set: {}, regexp: {}, error: {} }
+      const entry = await b.get('codec')
+      assert.deepEqual(entry?.value, expected)
+      assert.deepEqual(entry?.metadata, expected)
+      assert.deepEqual(await b.getMetadata('codec'), expected)
     })
 
     test('schemas validate writes, remote reads, listings, and iterators', async t => {
@@ -423,9 +614,9 @@ describe('cache', () => {
       assert.equal(preserved?.value, 2)
 
       // Simulate data written by a client that does not enforce this schema.
-      const { Packr } = await import('msgpackr')
-      const codec = new Packr({ moreTypes: true })
-      await admin.hset(`${prefix}:v2:entry::{child}`, 'value', codec.pack(-1))
+      const { default: msgpack5 } = await import('msgpack5')
+      const codec = msgpack5({ mapExtension: 0x4d })
+      await admin.hset(`${prefix}:v2:entry::{child}`, 'value', codec.encode(-1))
       await assert.rejects(b.get('child'), { code: 'MEMORIA_VALIDATION_FAILED' })
       await assert.rejects(b.list({ withValues: true }), { code: 'MEMORIA_VALIDATION_FAILED' })
       await assert.rejects(b.listByTags(['users'], { withValues: true }), { code: 'MEMORIA_VALIDATION_FAILED' })
@@ -631,6 +822,17 @@ describe('cache', () => {
         throw cause
       })
       await assert.rejects(a.set('publication', 2), { code: 'MEMORIA_STORAGE_ERROR', cause })
+    })
+
+    test('a registry failure reports the cause after storing the entry', async t => {
+      const { a, b } = await peers(t)
+      const cause = new Error('Registration failed.')
+      t.mock.method(Redis.prototype, 'sadd', async (): Promise<never> => {
+        throw cause
+      })
+      await assert.rejects(a.set('key', 1), { code: 'MEMORIA_STORAGE_ERROR', cause })
+      const stored = await b.get('key')
+      assert.equal(stored?.value, 1)
     })
 
     test('individual pipeline reply errors propagate after exec resolves', async t => {

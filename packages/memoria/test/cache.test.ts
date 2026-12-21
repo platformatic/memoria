@@ -6,6 +6,7 @@ import {
   MemoryCache,
   WorkerServer,
   createWorkerCache,
+  createWorkerServer,
   type Cache,
   Deadlines,
   WorkerCache,
@@ -19,6 +20,148 @@ import { isValidName } from '../src/validators.ts'
 import { setImmediate } from 'node:timers/promises'
 
 describe('cache', () => {
+  test('large tag deletions and cascades yield while close waits for completion', async () => {
+    for (const cascade of [false, true]) {
+      const cache = createCache()
+      await cache.set('root', 0, { tags: ['remove'] })
+      for (let i = 0; i < 300; i++) {
+        await cache.set(`entry-${i}`, i, cascade ? { parentIds: ['root'] } : { tags: ['remove'] })
+      }
+      let yielded = false
+      const turn = setImmediate().then(() => { yielded = true })
+      const deletion = cache.deleteByTags(['remove'])
+      const closing = cache.close()
+      await deletion
+      assert.equal(yielded, true)
+      await closing
+      await turn
+    }
+  })
+
+  test('worker discovery reports unsupported backends explicitly', async () => {
+    await using host = createCache()
+    Object.defineProperties(host, {
+      listCaches: { value: undefined },
+      pruneEmptyCaches: { value: undefined }
+    })
+    const view = host.namespace('users')
+    assert.equal(view.listCaches, undefined)
+    assert.equal(view.pruneEmptyCaches, undefined)
+    await using server = await createWorkerServer({ cache: host, name: 'unsupported-discovery' })
+    await using client = await createWorkerCache({ messagePort: attachPort('unsupported-discovery') })
+    assert.equal(server.status, 'ready')
+    await assert.rejects(client.listCaches(), { code: 'MEMORIA_UNSUPPORTED_OPERATION' })
+    await assert.rejects(client.pruneEmptyCaches(), { code: 'MEMORIA_UNSUPPORTED_OPERATION' })
+  })
+
+  test('worker discovery delegates to the host without applying the value schema', async () => {
+    const caches = [{ prefix: 'active', size: 2 }]
+    await using host = Object.assign(createCache(), {
+      listCaches: async () => caches,
+      pruneEmptyCaches: async () => ['empty']
+    })
+    await using server = await createWorkerServer({ cache: host, name: 'supported-discovery' })
+    await using client = await createWorkerCache({
+      messagePort: attachPort('supported-discovery'),
+      schema: {
+        '~standard': {
+          version: 1,
+          vendor: 'test',
+          validate: () => assert.fail('Discovery must not validate values.')
+        }
+      }
+    })
+    assert.equal(server.status, 'ready')
+    assert.deepEqual(await client.listCaches(), caches)
+    assert.deepEqual(await client.pruneEmptyCaches(), ['empty'])
+    const view = client.namespace('users')
+    assert.deepEqual(await view.listCaches(), caches)
+    assert.deepEqual(await view.pruneEmptyCaches(), ['empty'])
+  })
+
+  test('deleteByTags validates the entire filter and deletes overlapping matches before close', async () => {
+    await using cache = createCache()
+    await cache.set('parent', 1, { tags: ['red', 'blue'] })
+    await cache.set('child', 2, { tags: ['green'], parentIds: ['parent'] })
+    await cache.set('other', 3, { tags: ['green'] })
+    await cache.set('keep', 4, { tags: ['red'] })
+    await cache.deleteByTags([])
+    await assert.rejects(cache.deleteByTags(['red', '::private']), { code: 'MEMORIA_INVALID_OPTIONS' })
+    assert.deepEqual(await cache.list(), ['parent', 'child', 'other', 'keep'])
+
+    await cache.deleteByTags([['red', 'blue'], 'green'])
+    assert.deepEqual(await cache.list(), ['keep'])
+    const pending = cache.deleteByTags(['red'])
+    await cache.close()
+    await pending
+    await assert.rejects(cache.deleteByTags(['red']), { code: 'MEMORIA_CLOSED' })
+  })
+
+  test('discovery distinguishes namesakes and counts only live entries before cleanup', async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: 100 })
+    await using first = createCache({ name: 'users', expirationResolution: 10000 })
+    await using second = createMemoryCache({ name: 'users' })
+    await using hidden = new MemoryCache({ discoverable: false })
+    await hidden.set('private', 1)
+    await first.set('expired', 1, { ttl: 50 })
+    await first.set('stale', 2, { ttl: 50, staleTtl: 100 })
+    t.mock.timers.tick(100)
+
+    assert.deepEqual(await first.listCaches(), [
+      { id: first.id, name: 'users', size: 1 },
+      { id: second.id, name: 'users', size: 0 }
+    ])
+    const closing = first.close()
+    assert.deepEqual(await second.listCaches(), [{ id: second.id, name: 'users', size: 0 }])
+    await closing
+    await assert.rejects(first.listCaches(), { code: 'MEMORIA_CLOSED' })
+    await assert.rejects(first.pruneEmptyCaches(), { code: 'MEMORIA_CLOSED' })
+  })
+
+  test('memory discovery and pruning work through a worker and writes restore registrations', async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: 100 })
+    await using host = createCache({ discoverable: false })
+    await using active = createCache({ name: 'active', expirationResolution: 10000 })
+    await using expired = createCache({ name: 'expired', expirationResolution: 10000 })
+    await using empty = createCache({ name: 'empty' })
+    await active.set('stale', 1, { ttl: 50, staleTtl: 100 })
+    await expired.set('expired', 1, { ttl: 50 })
+    t.mock.timers.tick(100)
+    await using server = await createWorkerServer({ cache: host, name: 'memory-discovery' })
+    await using client = await createWorkerCache({ messagePort: attachPort('memory-discovery') })
+    assert.equal(server.status, 'ready')
+    assert.deepEqual(await client.listCaches(), [
+      { id: active.id, name: 'active', size: 1 },
+      { id: expired.id, name: 'expired', size: 0 },
+      { id: empty.id, name: 'empty', size: 0 }
+    ])
+    assert.deepEqual(await client.pruneEmptyCaches(), [expired.id, empty.id])
+    assert.equal(empty.status, 'ready')
+    assert.deepEqual(await active.pruneEmptyCaches(), [])
+    assert.deepEqual(await client.listCaches(), [{ id: active.id, name: 'active', size: 1 }])
+
+    await empty.set('new', 2)
+    assert.deepEqual(await host.listCaches(), [
+      { id: active.id, name: 'active', size: 1 },
+      { id: empty.id, name: 'empty', size: 1 }
+    ])
+    await active.delete('stale')
+    assert.deepEqual(await active.pruneEmptyCaches(), [active.id])
+    await active.set('new', 3)
+    assert.deepEqual(await active.listCaches(), [
+      { id: empty.id, name: 'empty', size: 1 },
+      { id: active.id, name: 'active', size: 1 }
+    ])
+  })
+
+  test('closing a pruned cache does not register it again', async () => {
+    await using cache = createCache()
+    await using observer = createCache({ discoverable: false })
+    assert.deepEqual(await observer.pruneEmptyCaches(), [cache.id])
+    await cache.close()
+    assert.deepEqual(await observer.listCaches(), [])
+  })
+
   test('await using closes memory caches on normal and exceptional scope exit', async () => {
     let disposed: Cache
     {
@@ -105,7 +248,41 @@ describe('cache', () => {
     })
   })
 
+  test('metadata reads respect stale and expired deadlines', async t => {
+    t.mock.timers.enable({ apis: ['Date'], now: 100 })
+    await using cache = createCache<number>()
+    await cache.set('key', 1, { ttl: 100, staleTtl: 100, metadata: false })
+    t.mock.timers.tick(100)
+    assert.equal(await cache.getMetadata('key'), undefined)
+    assert.equal(await cache.getMetadata('key', { allowStale: true }), false)
+    t.mock.timers.tick(100)
+    await cache.updateMetadata('key', true)
+    assert.equal(await cache.getMetadata('key', { allowStale: true }), undefined)
+  })
+
   for (const mode of ['local', 'messagePort', 'threadId']) {
+    test(`${mode}: metadata updates preserve the value, deadlines and descendants`, async t => {
+      const cache = await openCache(t, mode)
+      await cache.updateMetadata('missing', 1)
+      assert.equal(await cache.get('missing'), undefined)
+      await cache.set('root', 1, { metadata: { revision: 1 }, ttl: 60000, tags: ['red'] })
+      await cache.set('child', 2, { parentIds: ['root'] })
+      const before = await cache.get('root')
+      assert.deepEqual(before?.metadata, { revision: 1 })
+      await cache.updateMetadata('root', { revision: 2 })
+      assert.deepEqual(await cache.getMetadata('root'), { revision: 2 })
+      const expected = { ...before, metadata: { revision: 2 } }
+      assert.deepEqual(await cache.get('root'), expected)
+      assert.deepEqual(await cache.listByTags(['red'], { withValues: true }), [expected])
+      assert.deepEqual(await cache.children('root'), ['child'])
+      await cache.updateMetadata('root', undefined)
+      assert.equal(await cache.getMetadata('root'), undefined)
+      await cache.updateMetadata('root', null)
+      assert.equal(await cache.getMetadata('root'), null)
+      await cache.set('root', 3)
+      assert.equal(await cache.getMetadata('root'), undefined)
+    })
+
     test(`${mode}: invalid names reject before invalidating descendants`, async t => {
       const cache = await openCache(t, mode)
       await cache.set('root', 1)

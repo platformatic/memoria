@@ -1,6 +1,9 @@
 import {
   MemoriaError,
+  NamespacedCache,
   createMemoryCache,
+  isPublicTag,
+  tagFor,
   type BaseListOptions,
   type Cache,
   type ChildrenIteratorOptions,
@@ -12,11 +15,14 @@ import {
   type IteratorOptions,
   type LifecycleStatus,
   type ListItem,
+  type NamespaceDefaults,
   type ReconnectListener,
   type SetOptions,
   type TagFilter,
+  type TaggedListOptions,
   type TraversalContext,
-  type Unsubscribe
+  type Unsubscribe,
+  type ValkeyCacheInfo
 } from '@platformatic/memoria'
 import {
   validateEntryNames,
@@ -26,6 +32,8 @@ import {
   validateValue
 } from '@platformatic/memoria/validators'
 import type { Cluster, Command, Redis } from 'iovalkey'
+import { forEach } from 'hwp'
+import type { MessagePack } from 'msgpack5'
 import { randomUUID } from 'node:crypto'
 import { EventEmitter } from 'node:events'
 import {
@@ -49,9 +57,11 @@ import type {
   ValkeyCacheOptions
 } from './types.ts'
 
+export type { ValkeyCacheInfo } from '@platformatic/memoria'
 export type { Deserializer, Serializer, Tracking, ValkeyCacheOptions } from './types.ts'
 
 const fields = ['id', 'parentIds', 'tags', 'createdAt', 'updatedAt', 'staleAt', 'expiresAt']
+const registry = 'memoria:v2:caches'
 
 function validateInterval (delay: number): void {
   if (!Number.isInteger(delay) || delay < 0 || delay > 2147483647) {
@@ -77,6 +87,7 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
   #prefix: string
   #serializer?: Serializer<T>
   #deserializer?: Deserializer<T>
+  #metadataCodec?: MessagePack
   #pendingCacheUpdates: Map<string, number>
   #cacheUpdateSequence: number
   #client?: Client
@@ -112,14 +123,11 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
     if (options.tracking !== undefined && !['auto', 'native', 'pubsub'].includes(options.tracking)) {
       throw new MemoriaError('The tracking option must be auto, native, or pubsub.', 'MEMORIA_INVALID_OPTIONS')
     }
-    if (
-      (options.cluster && !options.nodes) ||
-      options.nodes?.length === 0 ||
-      options.connection?.keyPrefix ||
-      options.cluster?.redisOptions?.keyPrefix
-    ) {
+    const { cluster, nodes, connection } = options
+    if ((cluster && !nodes) || nodes?.length === 0 || connection?.keyPrefix || cluster?.redisOptions?.keyPrefix) {
       throw new MemoriaError('Use prefix for key names and supply nodes for cluster mode.', 'MEMORIA_INVALID_OPTIONS')
     }
+
     this.#options = { ...options }
     this.#id = randomUUID()
     this.#status = 'ready'
@@ -127,6 +135,7 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
     this.#cache =
       options.cache ??
       createMemoryCache<Entry<T>>({
+        discoverable: false,
         maxEntries: options.maxEntries,
         expirationResolution: options.expirationResolution
       })
@@ -150,6 +159,20 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
 
   get status (): LifecycleStatus {
     return this.#status
+  }
+
+  namespace<V = T> (name: string, defaults?: NamespaceDefaults): Cache<V> {
+    return new NamespacedCache<V>(this, name, defaults, this.#options.namespace)
+  }
+
+  ref (id: string): string {
+    validateName(id, 'id')
+    return id
+  }
+
+  belongsTo (id: string): boolean {
+    validateName(id, 'id')
+    return true
   }
 
   async get (key: string, options?: GetOptions): Promise<Entry<T> | undefined> {
@@ -191,6 +214,32 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
     }
   }
 
+  async deleteByTags (tags: TagFilter, internalTag?: string): Promise<void> {
+    this.#assertReady()
+    const { promise, resolve } = Promise.withResolvers<void>()
+    this.#requests.add(promise)
+
+    try {
+      // Collect IDs before deletion changes the indexes. Matches can share descendants.
+      const ids = await this.#listByTags(tags, { internalTag, offset: 0, batchSize: Number.MAX_SAFE_INTEGER }) as string[]
+      if (ids.length) {
+        await this.#deleteMany(ids, this.#createTraversal(ids[0], 'delete', this.id))
+      }
+    } finally {
+      this.#requests.delete(promise)
+      resolve()
+    }
+  }
+
+  listCaches (): Promise<ValkeyCacheInfo[]> {
+    return this.#discover('list')
+  }
+
+  async pruneEmptyCaches (): Promise<string[]> {
+    const removed = await this.#discover('prune')
+    return removed.map(cache => cache.prefix)
+  }
+
   async updateValidity (key: string, expiresAt: number | null): Promise<void> {
     this.#assertReady()
     const { promise, resolve } = Promise.withResolvers<void>()
@@ -207,6 +256,66 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
       } else {
         await this.#extendValidity(key, expiresAt, this.id)
       }
+    } finally {
+      this.#requests.delete(promise)
+      resolve()
+    }
+  }
+
+  async getMetadata (key: string, options?: GetOptions): Promise<unknown> {
+    this.#assertReady()
+    const client = this.#assertConnected()
+
+    // Keep close() from disconnecting the client before the metadata read completes.
+    const { promise, resolve } = Promise.withResolvers<void>()
+    this.#requests.add(promise)
+
+    try {
+      const [bytes, staleAt, expiresAt] = await client.hmgetBuffer(
+        this.#entryKey(key),
+        'metadata',
+        'staleAt',
+        'expiresAt'
+      )
+      this.#assertConnected(client)
+      const now = Date.now()
+      if (
+        bytes?.length &&
+        (expiresAt === null || Number(expiresAt) > now) &&
+        (options?.allowStale || staleAt === null || Number(staleAt) > now)
+      ) {
+        return await this.#decodeMetadata(bytes)
+      }
+    } catch (cause) {
+      throw this.#commandError(cause)
+    } finally {
+      this.#requests.delete(promise)
+      resolve()
+    }
+  }
+
+  async updateMetadata (id: string, metadata: unknown): Promise<void> {
+    this.#assertReady()
+    const client = this.#assertConnected()
+    const { promise, resolve } = Promise.withResolvers<void>()
+    this.#requests.add(promise)
+
+    try {
+      const key = this.#entryKey(id)
+      const bytes = metadata === undefined ? '' : await this.#encodeMetadata(metadata)
+      this.#assertConnected(client)
+
+      // FXX sets fields only if they already exist, so an expired entry cannot become a metadata-only hash.
+      const command = new this.#fieldCommand!('hsetex', [key, 'FXX', 'FIELDS', 1, 'metadata', bytes])
+      command.getKeys = this.#commandKeys.bind(this, key)
+      const changed = await client.sendCommand(command)
+      this.#assertConnected(client)
+      if (changed) {
+        await this.#invalidateCache(id)
+        await this.#publish({ type: 'updateMetadata', id, source: this.id })
+      }
+    } catch (cause) {
+      throw this.#commandError(cause)
     } finally {
       this.#requests.delete(promise)
       resolve()
@@ -304,32 +413,6 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
     )
   }
 
-  // Prettier removes the space after the generator star required by Standard.
-  // prettier-ignore
-  async * #iterate<O extends IteratorOptions> (
-    page: (offset: number, limit: number) => Promise<ListItem<T, O>[]>,
-    options?: O
-  ): AsyncIterableIterator<ListItem<T, O>> {
-    const batchSize = options?.batchSize ?? 10
-    let offset = options?.offset ?? 0
-    if (!Number.isSafeInteger(batchSize) || batchSize <= 0 || !Number.isSafeInteger(offset) || offset < 0) {
-      throw new MemoriaError(
-        'The batchSize must be a positive safe integer, and the offset must be a non-negative safe integer.',
-        'MEMORIA_INVALID_OPTIONS'
-      )
-    }
-
-    // Track requests per page so abandoning an iterator does not hold the cache open.
-    while (true) {
-      const items = await page(offset, batchSize)
-      yield * items
-      if (items.length < batchSize) {
-        return
-      }
-      offset += items.length
-    }
-  }
-
   onDisconnect (listener: DisconnectListener): Unsubscribe {
     return this.#listen('disconnect', listener)
   }
@@ -340,16 +423,6 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
 
   onClose (listener: CloseListener): Unsubscribe {
     return this.#listen('close', listener)
-  }
-
-  #listen (event: string, listener: CloseListener | DisconnectListener | ReconnectListener): Unsubscribe {
-    if (this.#status !== 'reconnecting') {
-      this.#assertReady()
-    }
-    this.#events.on(event, listener)
-    return (): void => {
-      this.#events.off(event, listener)
-    }
   }
 
   [Symbol.asyncDispose] (): Promise<void> {
@@ -392,6 +465,97 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
     return this.#startConnection()
   }
 
+  async #discover (mode: 'list' | 'prune'): Promise<ValkeyCacheInfo[]> {
+    this.#assertReady()
+    const client = this.#assertConnected()
+    const request = Promise.withResolvers<void>()
+    this.#requests.add(request.promise)
+
+    let caches: ValkeyCacheInfo[]
+    try {
+      caches = await this.#readRegistry(client, mode)
+      this.#assertConnected(client)
+    } catch (cause) {
+      throw this.#commandError(cause)
+    } finally {
+      this.#requests.delete(request.promise)
+      request.resolve()
+    }
+    return caches
+  }
+
+  async #readRegistry (client: Client, mode: 'list' | 'prune'): Promise<ValkeyCacheInfo[]> {
+    const prefixes = await client.smembers(registry)
+    const results = new Map<string, ValkeyCacheInfo>()
+
+    // Bound registry work and drain in-flight commands before reporting a failure.
+    await this.#concurrently(prefixes, async (prefix): Promise<void> => {
+      const index = `${prefix}:v2:entries`
+      const size = await client.hlen(index)
+      if (mode === 'list') {
+        if (size > 0) {
+          results.set(prefix, { prefix, size })
+        }
+        return
+      }
+
+      if (size > 0 || !await client.srem(registry, prefix)) {
+        return
+      }
+      // Restore the prefix if a writer registered it between HLEN and SREM.
+      if (await client.hlen(index)) {
+        await client.sadd(registry, prefix)
+        return
+      }
+      results.set(prefix, { prefix, size })
+    })
+
+    const caches: ValkeyCacheInfo[] = []
+    for (const prefix of prefixes) {
+      const cache = results.get(prefix)
+      if (cache !== undefined) {
+        caches.push(cache)
+      }
+    }
+    return caches
+  }
+
+  // Prettier removes the space after the generator star required by Standard.
+  // prettier-ignore
+  async * #iterate<O extends IteratorOptions> (
+    page: (offset: number, limit: number) => Promise<ListItem<T, O>[]>,
+    options?: O
+  ): AsyncIterableIterator<ListItem<T, O>> {
+    const batchSize = options?.batchSize ?? 10
+    let offset = options?.offset ?? 0
+    if (!Number.isSafeInteger(batchSize) || batchSize <= 0 || !Number.isSafeInteger(offset) || offset < 0) {
+      throw new MemoriaError(
+        'The batchSize must be a positive safe integer, and the offset must be a non-negative safe integer.',
+        'MEMORIA_INVALID_OPTIONS'
+      )
+    }
+
+    // Track requests per page so abandoning an iterator does not hold the cache open.
+    while (true) {
+      const items = await page(offset, batchSize)
+      yield * items
+      if (items.length < batchSize) {
+        return
+      }
+      offset += items.length
+    }
+  }
+
+  #listen (event: string, listener: CloseListener | DisconnectListener | ReconnectListener): Unsubscribe {
+    if (this.#status !== 'reconnecting') {
+      this.#assertReady()
+    }
+    this.#events.on(event, listener)
+    return (): void => {
+      this.#events.off(event, listener)
+    }
+  }
+
   #startConnection (): Promise<void> {
     this.#connectPromise ??= this.#connect().catch((cause): never => {
       this.#connectPromise = undefined
@@ -406,10 +570,10 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
   async #connect (): Promise<void> {
     if (this.#serializer === undefined) {
       // Load Watt's default codec only when the application has not supplied its own.
-      const { Packr } = await import('msgpackr')
-      const codec = new Packr({ moreTypes: true })
-      this.#serializer = value => codec.pack(value)
-      this.#deserializer = bytes => codec.unpack(bytes)
+      const { default: msgpack5 } = await import('msgpack5')
+      const codec = msgpack5({ mapExtension: 0x4d })
+      this.#serializer = value => codec.encode(value)
+      this.#deserializer = bytes => codec.decode(bytes) as T
     }
 
     if (this.#status === 'reconnecting') {
@@ -550,11 +714,44 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
     ) {
       return undefined
     }
-    return { ...entry, tags: [...entry.tags], parentIds: [...entry.parentIds] }
+    return { ...entry, tags: entry.tags.filter(isPublicTag), parentIds: [...entry.parentIds] }
+  }
+
+  // Custom value codecs can be specific to T. Metadata always uses MessagePack.
+  async #getMetadataCodec (): Promise<MessagePack> {
+    if (!this.#metadataCodec) {
+      const { default: msgpack5 } = await import('msgpack5')
+      this.#metadataCodec = msgpack5({ mapExtension: 0x4d })
+    }
+    return this.#metadataCodec
+  }
+
+  async #encodeMetadata (metadata: unknown): Promise<Buffer> {
+    try {
+      const codec = await this.#getMetadataCodec()
+      return codec.encode(metadata)
+    } catch (cause) {
+      throw new MemoriaError('The metadata could not be serialized.', 'MEMORIA_SERIALIZATION_FAILED', cause)
+    }
+  }
+
+  async #decodeMetadata (bytes: Buffer): Promise<unknown> {
+    try {
+      const codec = await this.#getMetadataCodec()
+      return codec.decode(bytes)
+    } catch (cause) {
+      throw new MemoriaError('The metadata could not be deserialized.', 'MEMORIA_SERIALIZATION_FAILED', cause)
+    }
   }
 
   async #set (id: string, value: T, options: SetOptions, source: string): Promise<void> {
     validateEntryNames(id, options)
+    const internalTag = tagFor(id, options, this.#options.namespace?.mapper)
+    const tags = [...new Set(options.tags)]
+    if (internalTag) {
+      tags.push(internalTag)
+    }
+
     const ttl = options.ttl ?? this.#options.ttl ?? 0
     const staleTtl = options.staleTtl ?? this.#options.staleTtl ?? 0
     if (![ttl, staleTtl].every((value): boolean => Number.isSafeInteger(value) && value >= 0)) {
@@ -571,6 +768,10 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
       this.#assertConnected(client)
     }
 
+    // Serialize before invalidating descendants and keep a snapshot for the local copy.
+    const metadata = options.metadata === undefined ? undefined : await this.#encodeMetadata(options.metadata)
+    const snapshot = metadata ? { metadata: await this.#decodeMetadata(metadata) } : {}
+
     // Replacement invalidates descendants, including those absent from the internal cache.
     const previous = await this.#read(id)
     if (previous) {
@@ -579,16 +780,20 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
     const now = Date.now()
     const parentIds = [...new Set(options.parentIds)].filter(parent => parent !== id)
     const expiresAt = await this.#bound(parentIds, ttl ? now + ttl + staleTtl : null)
-    await this.#write({
-      id,
-      value,
-      parentIds,
-      tags: [...new Set(options.tags)],
-      createdAt: previous?.createdAt ?? now,
-      updatedAt: now,
-      staleAt: ttl ? now + ttl : null,
-      expiresAt
-    })
+    await this.#write(
+      {
+        id,
+        value,
+        parentIds,
+        tags,
+        ...snapshot,
+        createdAt: previous?.createdAt ?? now,
+        updatedAt: now,
+        staleAt: ttl ? now + ttl : null,
+        expiresAt
+      },
+      metadata
+    )
     await this.#publish({ type: previous ? 'update' : 'create', id, source })
 
     // A formerly virtual parent can impose a new bound on existing children.
@@ -599,25 +804,84 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
         await this.#limitValidity(child, expiresAt, context)
       }
     }
+
+    // Register after the index is visible and peer invalidations have been sent.
+    const client = this.#assertConnected()
+    try {
+      await client.sadd(registry, this.#options.prefix)
+    } catch (cause) {
+      throw this.#commandError(cause)
+    }
   }
 
   async #delete (id: string, context: TraversalContext): Promise<void> {
-    validateName(id, 'id')
-    if (context.visited.has(id)) {
-      return
+    await this.#deleteMany([id], context)
+  }
+
+  async #deleteMany (ids: string[], context: TraversalContext): Promise<void> {
+    const levels: string[][] = []
+    let candidates = ids
+
+    // Finish discovering the graph before concurrent deletions remove its indexes.
+    while (candidates.length) {
+      const level: string[] = []
+      for (const id of candidates) {
+        validateName(id, 'id')
+        if (!context.visited.has(id)) {
+          context.visited.add(id)
+          level.push(id)
+        }
+      }
+      if (!level.length) {
+        break
+      }
+      levels.push(level)
+      const children: string[] = []
+      await this.#concurrently(level, async (id): Promise<void> => {
+        const descendants = await this.#directChildren(id)
+        for (const child of descendants) {
+          children.push(child)
+        }
+      })
+      candidates = children
     }
-    context.visited.add(id)
-    for (const child of await this.#directChildren(id)) {
-      await this.#delete(child, context)
+
+    // Process deeper levels first with one concurrency budget, including cascades.
+    for (const level of levels.reverse()) {
+      await this.#concurrently(level, async (id): Promise<void> => {
+        const entry = await this.#read(id)
+        if (!entry) {
+          return
+        }
+        await this.#forget(entry)
+        if (context.reason !== 'replace' || context.target !== id) {
+          /* c8 ignore next - else */
+          await this.#publish({ type: 'delete', id, source: context.source ?? this.id })
+        }
+      })
     }
-    const entry = await this.#read(id)
-    if (!entry) {
-      return
-    }
-    await this.#forget(entry)
-    if (context.reason !== 'replace' || context.target !== id) {
-      /* c8 ignore next - else */
-      await this.#publish({ type: 'delete', id, source: context.source ?? this.id })
+  }
+
+  async #concurrently (ids: string[], action: (id: string) => Promise<void>): Promise<void> {
+    let failure: unknown
+    let failed = false
+
+    // hwp can reject before its other tasks finish. Drain accepted work before returning.
+    await forEach(ids as unknown as AsyncIterable<string>, async (id: string): Promise<void> => {
+      if (failed) {
+        return
+      }
+      try {
+        await action(id)
+      } catch (cause) {
+        if (!failed) {
+          failed = true
+          failure = cause
+        }
+      }
+    }, 16)
+    if (failed) {
+      throw failure
     }
   }
 
@@ -700,12 +964,11 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
     return entry.expiresAt !== null && entry.expiresAt <= now
   }
 
-  async #write (entry: Entry<T>): Promise<void> {
+  async #write (entry: Entry<T>, metadata?: Buffer): Promise<void> {
     this.#assertConnected()
 
     try {
       const client = this.#client!
-      validateEntryNames(entry.id, entry)
       const key = this.#entryKey(entry.id)
       let bytes: Buffer
       try {
@@ -714,8 +977,11 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
         throw new MemoriaError('The cache entry value could not be serialized.', 'MEMORIA_SERIALIZATION_FAILED', cause)
       }
       const updates = client.pipeline()
+      // Reserve the field for FXX. Empty bytes cannot be a MessagePack value.
       updates.hset(
         key,
+        'metadata',
+        metadata ?? '',
         'id',
         entry.id,
         'parentIds',
@@ -825,13 +1091,12 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
     }
   }
 
-  async #listByTags (tags: TagFilter, options: ChildrenIteratorOptions): Promise<(string | Entry<T>)[]> {
+  async #listByTags (tags: TagFilter, options: TaggedListOptions): Promise<(string | Entry<T>)[]> {
     this.#assertConnected()
 
     try {
-      validateTagFilter(tags)
-      const groups = tags.map((group): string[] =>
-        (typeof group === 'string' ? [group] : group).map((tag): string => this.#tagKey(tag)))
+      validateTagFilter(tags, options.internalTag)
+      const groups = tags.map(group => (typeof group === 'string' ? [group] : group).map(tag => this.#tagKey(tag)))
       return await this.#listIndexes(groups, {
         withValues: options.withValues,
         /* c8 ignore next - else */
@@ -859,7 +1124,7 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
     }
   }
 
-  async #page (ids: Iterable<string>, options: ChildrenIteratorOptions): Promise<(string | Entry<T>)[]> {
+  async #page (ids: Iterable<string>, options: TaggedListOptions): Promise<(string | Entry<T>)[]> {
     this.#assertConnected()
 
     try {
@@ -867,7 +1132,11 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
       const now = Date.now()
       for (const id of ids) {
         const entry = await this.#readEntry(id, options.withValues)
-        if (entry && (options.expired || !this.#isExpired(entry, now))) {
+        if (
+          entry &&
+          (!options.internalTag || entry.tags.includes(options.internalTag)) &&
+          (options.expired || !this.#isExpired(entry, now))
+        ) {
           entries.push(entry)
         }
       }
@@ -877,7 +1146,8 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
       return entries
         .sort((a, b): number => a.updatedAt - b.updatedAt)
         .slice(start, start + (options.batchSize ?? Infinity))
-        .map((entry): string | Entry<T> => (options.withValues ? entry : entry.id))
+        .map((entry): string | Entry<T> =>
+          options.withValues ? { ...entry, tags: entry.tags.filter(isPublicTag) } : entry.id)
     } catch (cause) {
       throw this.#commandError(cause)
     }
@@ -1343,9 +1613,9 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
 
   async #readEntry (id: string, withValue = false): Promise<Entry<T> | undefined> {
     const client = this.#assertConnected()
-    const [storedId, parents, tags, created, updated, stale, expires, bytes] = await client.hmgetBuffer(
+    const [storedId, parents, tags, created, updated, stale, expires, bytes, metadata] = await client.hmgetBuffer(
       this.#entryKey(id),
-      ...(withValue ? [...fields, 'value'] : fields)
+      ...(withValue ? [...fields, 'value', 'metadata'] : fields)
     )
     if (storedId === null) {
       return undefined
@@ -1370,6 +1640,7 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
     return {
       id,
       parentIds: JSON.parse(parents!.toString()),
+      ...(metadata?.length ? { metadata: await this.#decodeMetadata(metadata) } : {}),
       tags: JSON.parse(tags!.toString()),
       createdAt: Number(created),
       updatedAt: Number(updated),
@@ -1425,7 +1696,7 @@ export class ValkeyCache<T = unknown> implements Cache<T> {
         if (skip) {
           skip--
         } else {
-          page.push(item)
+          page.push(typeof item === 'string' ? item : { ...item, tags: item.tags.filter(isPublicTag) })
         }
       }
     }

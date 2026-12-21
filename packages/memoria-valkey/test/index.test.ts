@@ -12,15 +12,16 @@ import {
 import { createValkeyCache, ValkeyCache } from '../src/index.ts'
 import { setImmediate } from 'node:timers/promises'
 import { mockDriver, storedEntry } from './driver.ts'
-import { Packr } from 'msgpackr'
+import msgpack5 from 'msgpack5'
 import { registerHooks } from 'node:module'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { MessageChannel } from 'node:worker_threads'
+import { attachPort } from '../../memoria/test/ports.ts'
 
-const codec = new Packr({ moreTypes: true })
-const serialize = (value: unknown): Buffer => codec.pack(value)
-const deserialize = (bytes: Buffer): unknown => codec.unpack(bytes)
+const codec = msgpack5({ mapExtension: 0x4d })
+const serialize = (value: unknown): Buffer => codec.encode(value)
+const deserialize = (bytes: Buffer): unknown => codec.decode(bytes)
 
 const numberSchema = {
   '~standard': {
@@ -33,6 +34,288 @@ const numberSchema = {
     }
   }
 }
+
+test('pruning repairs concurrent writes and ignores prefixes removed by peers', async t => {
+  mockDriver(t)
+  t.mock.method(Redis.prototype, 'smembers', async () => ['writer', 'peer'])
+  t.mock.method(Redis.prototype, 'srem', async (_: string, prefix: string) => Number(prefix === 'writer'))
+  let writerReads = 0
+  t.mock.method(Redis.prototype, 'hlen', async (key: string) =>
+    key.startsWith('writer:') ? Number(writerReads++ > 0) : 0)
+  const restore = t.mock.method(Redis.prototype, 'sadd', async () => 1)
+  await using cache = await createValkeyCache({ prefix: 'test' })
+  assert.deepEqual(await cache.pruneEmptyCaches(), [])
+  assert.deepEqual(restore.mock.calls[0].arguments, ['memoria:v2:caches', 'writer'])
+})
+
+test('failed discovery reuses the connection without disconnecting it', async t => {
+  const driver = mockDriver(t)
+  const cause = new Error('Unavailable')
+  t.mock.method(Cluster.prototype, 'smembers', async () => { throw cause })
+  await using cache = await createValkeyCache({ prefix: 'test', nodes: ['localhost'], cluster: { redisOptions: {} } })
+  const disconnect = t.mock.method(Cluster.prototype, 'disconnect', () => {})
+  await assert.rejects(cache.listCaches(), {
+    code: 'MEMORIA_STORAGE_ERROR', cause
+  })
+  assert.equal(driver.clusters[0].options.clusterRetryStrategy?.(1), null)
+  assert.equal(driver.clusters.length, 1)
+  assert.equal(disconnect.mock.callCount(), 0)
+})
+
+test('discovery via workers bypasses value schemas and reuses the hosted client', async t => {
+  const driver = mockDriver(t)
+  t.mock.method(Redis.prototype, 'smembers', async () => ['active', 'empty'])
+  t.mock.method(Redis.prototype, 'hlen', async (key: string) => Number(key.startsWith('active:')))
+  t.mock.method(Redis.prototype, 'srem', async () => 1)
+  await using cache = await createValkeyCache({ prefix: 'test' })
+  await using server = await createWorkerServer({ cache, name: 'discovery' })
+  await using client = await createWorkerCache({
+    messagePort: attachPort('discovery'),
+    schema: {
+      '~standard': {
+        version: 1,
+        vendor: 'test',
+        validate: () => { throw new Error('Discovery must not validate values.') }
+      }
+    }
+  })
+  assert.equal(server.status, 'ready')
+  assert.deepEqual(await client.listCaches(), [{ prefix: 'active', size: 1 }])
+  assert.deepEqual(await client.pruneEmptyCaches(), ['empty'])
+  assert.equal(driver.clients.length, 1)
+})
+
+test('discovery observes connection and closed lifecycle errors', async t => {
+  mockDriver(t)
+  const cache = new ValkeyCache({ prefix: 'test' })
+  await assert.rejects(cache.listCaches(), { code: 'MEMORIA_NOT_CONNECTED' })
+  await assert.rejects(cache.pruneEmptyCaches(), { code: 'MEMORIA_NOT_CONNECTED' })
+  await cache.close()
+  await assert.rejects(cache.listCaches(), { code: 'MEMORIA_CLOSED' })
+})
+
+test('discovery bounds registry concurrency for listing and pruning', async t => {
+  mockDriver(t)
+  const prefixes = Array.from({ length: 40 }, (_, i) => `cache-${i}`)
+  t.mock.method(Redis.prototype, 'smembers', async () => prefixes)
+  t.mock.method(Redis.prototype, 'srem', async () => 1)
+  let active = 0
+  let peak = 0
+  let size = 1
+  const reads = t.mock.method(Redis.prototype, 'hlen', async () => {
+    peak = Math.max(peak, ++active)
+    try {
+      await setImmediate()
+      return size
+    } finally {
+      active--
+    }
+  })
+  await using cache = await createValkeyCache({ prefix: 'test' })
+
+  assert.deepEqual(await cache.listCaches(), prefixes.map(prefix => ({ prefix, size: 1 })))
+  assert.equal(peak, 16)
+  assert.equal(active, 0)
+  assert.equal(reads.mock.callCount(), 40)
+
+  size = 0
+  peak = 0
+  assert.deepEqual(await cache.pruneEmptyCaches(), prefixes)
+  assert.equal(peak, 16)
+  assert.equal(active, 0)
+  assert.equal(reads.mock.callCount(), 120)
+})
+
+test('discovery drains registry reads after a command failure before closing', async t => {
+  const driver = mockDriver(t)
+  const started = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<number>()
+  const cause = new Error('Registry read failed.')
+  t.mock.method(Redis.prototype, 'smembers', async () => ['pending', 'failed', 'queued'])
+  const reads = t.mock.method(Redis.prototype, 'hlen', async (key: string) => {
+    if (key.startsWith('failed:')) {
+      throw cause
+    }
+    started.resolve()
+    return release.promise
+  })
+  const cache = await createValkeyCache({ prefix: 'test' })
+  const listing = cache.listCaches()
+  const rejected = assert.rejects(listing, { code: 'MEMORIA_STORAGE_ERROR', cause })
+  await started.promise
+  await setImmediate()
+  const disconnect = t.mock.method(driver.clients[0], 'disconnect', () => {})
+  const closing = cache.close()
+  assert.equal(disconnect.mock.callCount(), 0)
+  release.resolve(1)
+  await rejected
+  await closing
+  assert.equal(reads.mock.callCount(), 2)
+  assert.equal(disconnect.mock.callCount(), 1)
+})
+
+test('discovery cannot return a result from a disconnected client', async t => {
+  const driver = mockDriver(t)
+  const started = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<string[]>()
+  t.mock.method(Redis.prototype, 'smembers', () => {
+    started.resolve()
+    return release.promise
+  })
+  const cache = await createValkeyCache({ prefix: 'test', reconnectAttempts: 0 })
+  const listing = cache.listCaches()
+  const rejected = assert.rejects(listing, { code: 'MEMORIA_DISCONNECTED' })
+  await started.promise
+  driver.clients[0].emit('end')
+  release.resolve([])
+  await rejected
+  await cache.close()
+})
+
+test('tag deletion and single-root cascades share a bounded concurrency budget', async t => {
+  const driver = mockDriver(t)
+  await using cache = await createValkeyCache({ prefix: 'parallel' })
+  const children = Array.from({ length: 40 }, (_, i) => `child-${i}`)
+  const graph = new Map([
+    ['root', children],
+    ...children.map(id => [id, ['shared']] as [string, string[]]),
+    ['shared', ['root']]
+  ])
+  let reading = 0
+  let peakReads = 0
+  let deleting = 0
+  let peakDeletes = 0
+  t.mock.method(Redis.prototype, 'hgetall', async (key: string) => {
+    reading++
+    peakReads = Math.max(peakReads, reading)
+    await setImmediate()
+    reading--
+    const ids = key.endsWith('tag::remove')
+      ? ['root', 'child-0']
+      : graph.get(key.slice('parallel:v2:entry:children::{'.length, -1)) ?? []
+    return Object.fromEntries(ids.map(id => [id, '1']))
+  })
+  t.mock.method(Redis.prototype, 'exists', async (key: string) => Number(driver.entries.has(key)))
+  t.mock.method(Redis.prototype, 'hdel', async () => 1)
+  t.mock.method(Redis.prototype, 'del', async (key: string) => Number(driver.entries.delete(key)))
+  const published: string[] = []
+  t.mock.method(Redis.prototype, 'publish', async (_: string, payload: string) => {
+    deleting++
+    peakDeletes = Math.max(peakDeletes, deleting)
+    await setImmediate()
+    deleting--
+    const message = JSON.parse(payload)
+    published.push(message.event.id)
+    return 1
+  })
+
+  for (const byTags of [false, true]) {
+    published.length = 0
+    for (const id of graph.keys()) {
+      driver.entries.set(`parallel:v2:entry::{${id}}`, storedEntry(id, 1))
+    }
+    if (byTags) {
+      await cache.deleteByTags(['remove'])
+    } else {
+      await cache.delete('root')
+    }
+    assert.equal(driver.entries.size, 0)
+    assert.equal(published.length, graph.size)
+    assert.equal(new Set(published).size, graph.size)
+  }
+  assert.ok(peakReads > 1 && peakReads <= 16)
+  assert.ok(peakDeletes > 1 && peakDeletes <= 16)
+})
+
+test('failed parallel deletion drains accepted work before close disconnects', async t => {
+  const driver = mockDriver(t)
+  const ids = Array.from({ length: 40 }, (_, i) => `child-${i}`)
+  for (const id of ['root', ...ids]) {
+    driver.entries.set(`drain:v2:entry::{${id}}`, storedEntry(id, 1))
+  }
+  t.mock.method(Redis.prototype, 'hgetall', async (key: string) =>
+    key.endsWith('{root}') ? Object.fromEntries(ids.map(id => [id, '1'])) : {})
+  t.mock.method(Redis.prototype, 'exists', async () => 1)
+  t.mock.method(Redis.prototype, 'hdel', async () => 1)
+  t.mock.method(Redis.prototype, 'del', async () => 1)
+  const started = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<void>()
+  const cause = new Error('Deletion failed.')
+  let active = 0
+  t.mock.method(Redis.prototype, 'publish', async (_: string, payload: string) => {
+    active++
+    started.resolve()
+    await release.promise
+    active--
+    if (JSON.parse(payload).event.id === 'child-0') {
+      throw cause
+    }
+    return 1
+  })
+  const cache = await createValkeyCache({ prefix: 'drain' })
+  const deletion = cache.delete('root')
+  const rejected = assert.rejects(deletion, { code: 'MEMORIA_STORAGE_ERROR', cause })
+  await started.promise
+  await setImmediate()
+  assert.equal(active, 16)
+  const disconnect = t.mock.method(driver.clients[0], 'disconnect', () => {
+    assert.equal(active, 0)
+  })
+  const closing = cache.close()
+  assert.equal(disconnect.mock.callCount(), 0)
+  release.resolve()
+  await rejected
+  await closing
+  assert.equal(disconnect.mock.callCount(), 1)
+})
+
+test('closing waits for a pending metadata read before disconnecting', async t => {
+  const driver = mockDriver(t)
+  const started = Promise.withResolvers<void>()
+  const release = Promise.withResolvers<(Buffer | null)[]>()
+  t.mock.method(Redis.prototype, 'hmgetBuffer', () => {
+    started.resolve()
+    return release.promise
+  })
+  await using cache = await createValkeyCache({ prefix: 'metadata' })
+  const reading = cache.getMetadata('a')
+  await started.promise
+  const disconnect = t.mock.method(driver.clients[0], 'disconnect')
+  const closing = cache.close()
+
+  // Let shutdown reach its pending-request barrier before completing the read.
+  try {
+    await setImmediate()
+    assert.equal(cache.status, 'closing')
+    assert.equal(disconnect.mock.callCount(), 0)
+  } finally {
+    release.resolve([serialize({ version: 1 }), null, null])
+  }
+
+  assert.deepEqual(await reading, { version: 1 })
+  await closing
+  assert.equal(cache.status, 'closed')
+  assert.equal(disconnect.mock.callCount(), 1)
+})
+
+test('metadata bypasses the value codec and reports malformed payloads', async t => {
+  const driver = mockDriver(t)
+  await using cache = await createValkeyCache({ prefix: 'data', serializer: serialize, deserializer: () => assert.fail() })
+  const entry = storedEntry('a', 1)
+  entry.metadata = { version: 1 }
+  driver.entries.set('data:v2:entry::{a}', entry)
+  assert.deepEqual(await cache.getMetadata('a'), entry.metadata)
+  entry.staleAt = 1
+  assert.equal(await cache.getMetadata('a'), undefined)
+  assert.deepEqual(await cache.getMetadata('a', { allowStale: true }), entry.metadata)
+
+  const invalid = { code: 'MEMORIA_SERIALIZATION_FAILED' }
+  const cyclic: unknown[] = []
+  cyclic.push(cyclic)
+  await assert.rejects(cache.updateMetadata('a', cyclic), invalid)
+  t.mock.method(driver.clients[0], 'hmgetBuffer', async () => [Buffer.from([0xd9]), null, null])
+  await assert.rejects(cache.getMetadata('a'), invalid)
+})
 
 describe('schema validation', () => {
   test('invalid schemas reject construction', () => {
@@ -554,6 +837,18 @@ describe('lifecycle', () => {
 })
 
 describe('internal-cache', () => {
+  test('discovery hides implicit copies and respects supplied memory caches', async t => {
+    mockDriver(t)
+    await using supplied = new MemoryCache<Entry>({ name: 'supplied' })
+    const before = await supplied.listCaches()
+    await using implicit = await createValkeyCache({ prefix: 'implicit' })
+    await using borrowed = await createValkeyCache({ prefix: 'borrowed', cache: supplied })
+    await implicit.get('missing')
+    await borrowed.get('missing')
+    assert.ok(before.some(cache => cache.id === supplied.id))
+    assert.deepEqual(await supplied.listCaches(), before)
+  })
+
   test('slow internal fills do not serialize unrelated reads or survive invalidation', async t => {
     const driver = mockDriver(t)
     const internal = new MemoryCache<Entry<number>>()
@@ -850,13 +1145,13 @@ describe('internal-cache', () => {
 })
 
 describe('optional-dependency', () => {
-  test('msgpackr is loaded only during connection setup without a custom codec', async t => {
+  test('msgpack5 is loaded only during connection setup without a custom codec', async t => {
     mockDriver(t)
     const cause = new Error('default codec unavailable')
     let imports = 0
     const hook = registerHooks({
       resolve (specifier, context, next) {
-        if (specifier === 'msgpackr') {
+        if (specifier === 'msgpack5') {
           imports++
           throw cause
         }
@@ -905,8 +1200,6 @@ describe('public-api', () => {
     const value = {
       plain: { name: 'Ada' },
       map: new Map([['a', 1]]),
-      set: new Set([1, 2]),
-      regexp: /hello/i,
       bytes: Buffer.from('hello'),
       date: new Date(1000)
     }
@@ -915,6 +1208,17 @@ describe('public-api', () => {
     t.after(() => cache.close())
     const entry = await cache.get('a')
     assert.deepEqual(entry?.value, value)
+  })
+
+  test('the default codec rejects unsupported values and bigint metadata', async t => {
+    mockDriver(t)
+    const cache = await createValkeyCache({ prefix: 'codec' })
+    t.after(() => cache.close())
+
+    for (const value of [123n, undefined, [undefined]]) {
+      await assert.rejects(cache.set('a', value), { code: 'MEMORIA_SERIALIZATION_FAILED' })
+    }
+    await assert.rejects(cache.set('a', 1, { metadata: 123n }), { code: 'MEMORIA_SERIALIZATION_FAILED' })
   })
 })
 
